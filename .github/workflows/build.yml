@@ -1,0 +1,205 @@
+name: Build rtl9617c ImmortalWrt
+
+# 手动触发 + 修改本文件/配置时自动触发
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'configs/**'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  CCACHE_DIR: /home/runner/.ccache
+  CCACHE_MAXSIZE: 3G
+  CCACHE_COMPRESS: 'true'
+  CCACHE_COMPRESSLEVEL: '6'
+
+jobs:
+  build:
+    name: build-${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 两个分片并行，避免单任务撞上 GitHub Actions 6 小时上限
+          - shard: youhua
+            devices: >-
+              youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g
+              youhua_pt1570_h10_cu_2p5g youhua_pt1570_r10_4ge
+          - shard: tianyi
+            devices: >-
+              tianyi_tyfza1_2p5g tianyi_tyfza1_2p5g_asic
+              tianyi_tyfza1_4ge tianyi_tyfza1_4ge_asic
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift /usr/local/.ghcup 2>/dev/null || true
+          sudo rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+          sudo docker image prune -a -f 2>/dev/null || true
+          df -h /
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler fastjar flex gawk gettext gperf git gnutls-dev \
+            haveged help2man intltool libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          echo "clang: $(clang --version | head -1)"
+          echo "lld:   $(ld.lld --version | head -1)"
+
+      - name: Install Rust toolchain (pon-control / openwrt-fttr 需要)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          . "$HOME/.cargo/env"
+          rustup target add aarch64-unknown-linux-musl
+          cargo --version
+          rustc --version
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.ccache
+            .ccache
+          key: ccache-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.shard }}-
+
+      - name: Update feeds and pull submodules
+        run: |
+          ./scripts/feeds update -a
+          # rtl9617c-packages 下的包全部是 git submodule，必须显式拉取
+          git -C feeds/rtl9617c submodule update --init --recursive --depth 1
+          ls feeds/rtl9617c/rtl9617c-pon-control >/dev/null
+          ls feeds/rtl9617c/rtl9617c-pe-offload >/dev/null
+
+      - name: Remove ssrplus+ and mosdns from feeds
+        run: |
+          # 双保险第一层：直接从 feed 源码里删掉，确保 feeds install 不会链接进来
+          for p in \
+            feeds/luci/applications/luci-app-ssr-plus \
+            feeds/luci/applications/luci-app-mosdns \
+            feeds/packages/net/mosdns \
+            feeds/packages/net/shadowsocksr-libev \
+            feeds/packages/net/ssr-libev
+          do
+            if [ -e "$p" ]; then echo "removing $p"; rm -rf "$p"; fi
+          done
+          echo "--- 残留检查 ---"
+          find feeds -maxdepth 3 \( -iname '*ssr-plus*' -o -iname '*mosdns*' \) | head || true
+          echo "(以上为空即表示已彻底移除)"
+
+      - name: Install feeds
+        run: ./scripts/feeds install -a
+
+      - name: Inject ShellCrash (scripts + mihomo core + first-boot init)
+        run: |
+          set -e
+          # ShellCrash 没有 OpenWrt 包定义，只能走 files/ 注入
+          curl -fsSL --retry 3 -o /tmp/ShellCrash.tar.gz \
+            "https://raw.githubusercontent.com/juewuy/ShellCrash/dev/ShellCrash.tar.gz"
+          mkdir -p files/etc/ShellCrash
+          tar -zxf /tmp/ShellCrash.tar.gz -C files/etc/ShellCrash
+
+          # 预置 mihomo(meta) arm64 内核，开机即用、无需联网下载
+          curl -fsSL --retry 3 -o files/etc/ShellCrash/CrashCore.tar.gz \
+            "https://raw.githubusercontent.com/juewuy/ShellCrash/dev/bin/meta/clash-linux-arm64.tar.gz"
+
+          chmod +x files/etc/ShellCrash/start.sh files/etc/ShellCrash/menu.sh || true
+          chmod +x files/etc/ShellCrash/starts/*.sh files/etc/ShellCrash/menus/*.sh 2>/dev/null || true
+          chmod +x files/etc/ShellCrash/libs/*.sh 2>/dev/null || true
+
+          # 首次启动执行 init.sh：生成 /etc/init.d/shellcrash 并启用自启
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/96-shellcrash <<'UCI'
+          #!/bin/sh
+          CRASHDIR=/etc/ShellCrash
+          export CRASHDIR
+          version=$(cat "$CRASHDIR/version" 2>/dev/null)
+          my_alias=crash
+          . "$CRASHDIR/init.sh" >/dev/null 2>&1
+          [ -x /etc/init.d/shellcrash ] && /etc/init.d/shellcrash enable
+          exit 0
+          UCI
+          chmod +x files/etc/uci-defaults/96-shellcrash
+
+          echo "===== ShellCrash 预置结果 ====="
+          ls files/etc/ShellCrash | head -20
+          du -sh files/etc/ShellCrash
+
+      - name: Generate .config
+        run: |
+          cp configs/rtl9617c-seed.config .config
+          for d in ${{ matrix.devices }}; do
+            echo "CONFIG_TARGET_rtl9617c_generic_DEVICE_${d}=y" >> .config
+          done
+          make defconfig
+          echo "===== 选中的设备 ====="
+          grep -E '^CONFIG_TARGET_rtl9617c_generic_DEVICE_' .config
+          echo "===== ccache ====="
+          grep -E '^CONFIG_CCACHE' .config || echo "警告: ccache 未启用"
+          echo "===== ssr-plus / mosdns 状态（应为空）====="
+          grep -E '^CONFIG_PACKAGE_(luci-app-ssr-plus|mosdns|luci-app-mosdns)=y' .config \
+            && { echo "ERROR: ssr-plus/mosdns 仍被启用"; exit 1; } || echo "OK: 未启用"
+
+      - name: Download package sources
+        run: |
+          make -j$(nproc) download || make -j1 download || true
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          make -j$(nproc) 2>&1 | tee build.log
+
+      - name: Collect images
+        if: always()
+        run: |
+          mkdir -p out
+          find bin/targets -type f \( -name '*.itb' -o -name 'sha256sums' \) -exec cp {} out/ \; 2>/dev/null || true
+          ls -lh out || true
+
+      - name: Upload firmware
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtl9617c-firmware-${{ matrix.shard }}
+          path: out/*
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.shard }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
