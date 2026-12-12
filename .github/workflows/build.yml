@@ -114,33 +114,6 @@ jobs:
       - name: Install feeds
         run: ./scripts/feeds install -a
 
-      - name: Stage ShellCrash package
-        run: |
-          set -e
-          # 上游只有 tar.gz，没有包定义；这里把它解成 package/shellcrash 的源
-          curl -fsSL --retry 3 -o /tmp/ShellCrash.tar.gz \
-            "https://raw.githubusercontent.com/juewuy/ShellCrash/dev/ShellCrash.tar.gz"
-
-          mkdir -p package/shellcrash/files/program
-          tar -zxf /tmp/ShellCrash.tar.gz -C package/shellcrash/files/program
-
-          # 启动脚本直接取官方的 procd 版本，随包一起升级
-          cp package/shellcrash/files/program/starts/shellcrash.procd \
-             package/shellcrash/files/shellcrash.init
-          chmod +x package/shellcrash/files/shellcrash.init
-
-          # 内核随包发布，apk 可单独装到任意同架构设备，无需联网下载
-          mkdir -p package/shellcrash/files/core
-          curl -fsSL --retry 3 -o package/shellcrash/files/core/CrashCore.tar.gz \
-            "https://raw.githubusercontent.com/juewuy/ShellCrash/dev/bin/meta/clash-linux-arm64.tar.gz"
-
-          echo "===== 包内容 ====="
-          ls package/shellcrash/files/program | head -20
-          du -sh package/shellcrash/files/program package/shellcrash/files/core
-          echo "===== 校验包定义存在 ====="
-          ls -l package/shellcrash/Makefile package/shellcrash/files/setup.sh \
-                package/shellcrash/files/keep.d package/shellcrash/files/96-shellcrash
-
       - name: Generate .config
         run: |
           cp configs/rtl9617c-seed.config .config
@@ -160,7 +133,6 @@ jobs:
 
           grep -q '^CONFIG_TARGET_MULTI_PROFILE=y' .config || { echo "ERROR: MULTI_PROFILE 未生效"; exit 1; }
           grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y' .config || { echo "ERROR: PER_DEVICE_ROOTFS 未生效"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_shellcrash=m' .config || { echo "ERROR: shellcrash 应为 =m（只编译不装进镜像）"; exit 1; }
 
           echo "===== ccache ====="
           grep -E '^CONFIG_(DEVEL|CCACHE)' .config || echo "警告: ccache 未启用"
@@ -188,25 +160,11 @@ jobs:
           set -o pipefail
           make -j$(nproc) 2>&1 | tee build.log
 
-      - name: Verify shellcrash packaging
-        run: |
-          echo "=== 生成的 apk ==="
-          find bin -name 'shellcrash*.apk' | head -5
-          find bin -name 'shellcrash*.apk' | grep -q . || { echo "ERROR: shellcrash apk 未生成"; exit 1; }
-
-          echo "=== 确认没有内置进镜像 ==="
-          if grep -qh '^shellcrash' bin/targets/rtl9617c/generic/*.manifest 2>/dev/null; then
-            echo "ERROR: shellcrash 被装进镜像了（应为 =m）"; exit 1
-          fi
-          echo "OK: 镜像内无 shellcrash"
-
       - name: Collect images
         if: always()
         run: |
           mkdir -p out
           find bin/targets -type f \( -name '*.itb' -o -name 'sha256sums' -o -name '*.manifest' \) -exec cp {} out/ \; 2>/dev/null || true
-          # 单独发布的 shellcrash 插件（apk）
-          find bin/packages -name 'shellcrash*.apk' -exec cp {} out/ \; 2>/dev/null || true
           ls -lh out || true
 
       - name: Upload firmware
@@ -246,8 +204,7 @@ jobs:
         run: |
           mkdir -p dist
           find artifacts -name '*.itb' -exec cp {} dist/ \;
-          find artifacts -name '*.apk' -exec cp {} dist/ \; 2>/dev/null || true
-          echo "镜像 $(ls dist/*.itb 2>/dev/null | wc -l) 个，插件 apk $(ls dist/*.apk 2>/dev/null | wc -l) 个"
+          echo "镜像 $(ls dist/*.itb 2>/dev/null | wc -l) 个"
           ls -lh dist
 
       - name: Compose release notes
@@ -279,23 +236,9 @@ jobs:
             echo ""
             echo "</details>"
             echo ""
-            echo "### ShellCrash 插件（可单独安装，不依赖本固件）"
-            echo ""
-            for f in dist/*.apk; do
-              [ -e "$f" ] && echo "- \`$(basename "$f")\` — $(du -h "$f" | cut -f1)，已内置 mihomo arm64 内核"
-            done
-            echo ""
-            echo '```sh'
-            echo '# 装到任意 aarch64_cortex-a53 的 ImmortalWrt/OpenWrt 上：'
-            echo 'apk add --allow-untrusted ./shellcrash-1.9.4-r1.apk'
-            echo '# 卸载（保留 /etc/ShellCrash 下的用户配置）：'
-            echo 'apk del shellcrash'
-            echo '```'
-            echo ""
             echo "### 说明"
             echo ""
             echo "- **已排除** \`luci-app-ssr-plus\` 与 \`mosdns\` / \`luci-app-mosdns\`：feed 层删除 + \`.config\` 显式关闭 + 编译前断言校验"
-            echo "- **ShellCrash 未内置**，作为独立 apk 附在本页，需要时手动装（见上节）"
             echo "- 管理地址 \`http://192.168.1.1\`，用户 \`root\`，密码空"
             echo "- \`PT1570-H10-CT\` 不在上游机型列表（上游只有 CU），刷 CU 固件需 \`sysupgrade -F\`"
             echo "- 每台机器有两个镜像：\`*-initramfs-recovery.itb\`（U-Boot TFTP 救援）与 \`*-squashfs-sysupgrade.itb\`（正式刷机）"
@@ -308,7 +251,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="rtl9617c-$(date +%Y%m%d)-r${{ github.run_number }}"
-          assets=$(ls dist/*.itb dist/*.apk 2>/dev/null)
+          assets=$(ls dist/*.itb 2>/dev/null)
           gh release create "$tag" $assets \
             --repo "${{ github.repository }}" \
             --title "RTL9617C ImmortalWrt ${tag}" \
