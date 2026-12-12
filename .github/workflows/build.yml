@@ -189,6 +189,8 @@ jobs:
         with:
           name: config-${{ matrix.shard }}
           path: .config
+          # .config 是隐藏文件，v4 默认不上传，必须显式打开
+          include-hidden-files: true
           retention-days: 7
 
       - name: Download package sources
@@ -204,7 +206,7 @@ jobs:
         if: always()
         run: |
           mkdir -p out
-          find bin/targets -type f \( -name '*.itb' -o -name 'sha256sums' \) -exec cp {} out/ \; 2>/dev/null || true
+          find bin/targets -type f \( -name '*.itb' -o -name 'sha256sums' -o -name '*.manifest' \) -exec cp {} out/ \; 2>/dev/null || true
           ls -lh out || true
 
       - name: Upload firmware
@@ -251,6 +253,8 @@ jobs:
         run: |
           cfg=$(ls artifacts/config-*/.config 2>/dev/null | head -1)
           n=$( [ -n "$cfg" ] && grep -c '^CONFIG_PACKAGE_.*=y' "$cfg" || echo 0 )
+          echo "找到 .config: ${cfg:-无} / 包数: $n"
+          [ "$n" -gt 0 ] || { echo "ERROR: 插件清单为空，拒绝发布"; exit 1; }
           {
             echo "## RTL9617C (Taurus) ImmortalWrt"
             echo ""
