@@ -89,11 +89,20 @@ jobs:
 
       - name: Update feeds and pull submodules
         run: |
+          # 追加 Nikki 第三方 feed（mihomo-meta 内核 + nikki + luci-app-nikki）
+          # 必须写 ;main：feeds 对 src-git 默认拉 master，而该仓库只有 main
+          grep -q '^src-git nikki ' feeds.conf.default || \
+            echo 'src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main' >> feeds.conf.default
           ./scripts/feeds update -a
           # rtl9617c-packages 下的包全部是 git submodule，必须显式拉取
           git -C feeds/rtl9617c submodule update --init --recursive --depth 1
           ls feeds/rtl9617c/rtl9617c-pon-control >/dev/null
           ls feeds/rtl9617c/rtl9617c-pe-offload >/dev/null
+          # nikki feed 完整性检查（缺一个都说明 feed 没拉到）
+          ls feeds/nikki/nikki/Makefile >/dev/null
+          ls feeds/nikki/luci-app-nikki/Makefile >/dev/null
+          ls feeds/nikki/mihomo-meta/Makefile >/dev/null
+          echo "nikki feed OK"
 
       - name: Remove ssrplus+ and mosdns from feeds
         run: |
@@ -113,6 +122,14 @@ jobs:
 
       - name: Install feeds
         run: ./scripts/feeds install -a
+
+      - name: Preserve nikki config across sysupgrade
+        run: |
+          # /etc/nikki 不在任何 /lib/upgrade/keep.d 里，刷固件时会被丢掉；
+          # 这里把保留规则打进 base-files，用户升级后配置和规则集还在
+          conf=package/base-files/files/etc/sysupgrade.conf
+          grep -q '^/etc/nikki/' "$conf" || echo '/etc/nikki/' >> "$conf"
+          tail -3 "$conf"
 
       - name: Generate .config
         run: |
@@ -141,6 +158,17 @@ jobs:
           echo "===== ssr-plus / mosdns 状态（应为空）====="
           grep -E '^CONFIG_PACKAGE_(luci-app-ssr-plus|mosdns|luci-app-mosdns)=y' .config \
             && { echo "ERROR: ssr-plus/mosdns 仍被启用"; exit 1; } || echo "OK: 未启用"
+
+          echo "===== nikki / mihomo 状态 ====="
+          grep -E '^CONFIG_PACKAGE_(luci-app-nikki|nikki|mihomo-meta|yq|kmod-dummy|ip-full)=y' .config
+          for s in luci-app-nikki nikki mihomo-meta yq kmod-dummy ip-full; do
+            grep -q "^CONFIG_PACKAGE_${s}=y" .config \
+              || { echo "ERROR: 缺少包 $s（nikki 依赖链没解析成功）"; exit 1; }
+          done
+          if grep -q '^CONFIG_PACKAGE_mihomo-alpha=y' .config; then
+            echo "ERROR: 同时选中了 mihomo-alpha，与 mihomo-meta 冲突"; exit 1
+          fi
+          echo "OK: nikki 依赖链完整"
 
       - name: Upload used .config
         uses: actions/upload-artifact@v4
