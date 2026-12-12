@@ -51,6 +51,8 @@ endef
 define Package/shellcrash/install
 	$(INSTALL_DIR) $(1)/etc/ShellCrash
 	$(CP) ./files/program/. $(1)/etc/ShellCrash/
+	# 内核随包发布，单独装到别的机器上也能直接跑，无需联网下载
+	$(INSTALL_DATA) ./files/core/CrashCore.tar.gz $(1)/etc/ShellCrash/CrashCore.tar.gz
 	$(INSTALL_DIR) $(1)/usr/share/shellcrash
 	$(INSTALL_BIN) ./files/setup.sh $(1)/usr/share/shellcrash/setup.sh
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
