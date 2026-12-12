@@ -1,4 +1,0 @@
-#!/bin/sh
-# 镜像首次启动执行（uci-defaults 跑完会自动删除本文件）
-/usr/share/shellcrash/setup.sh
-exit 0
