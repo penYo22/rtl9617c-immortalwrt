@@ -159,14 +159,27 @@ jobs:
       - name: Generate .config
         run: |
           cp configs/rtl9617c-seed.config .config
+          # 多机型要用 TARGET_DEVICE_<conf>_DEVICE_<name> 这个符号；
+          # TARGET_<conf>_DEVICE_<name> 是 choice 里的单选符号，写多个只会剩最后一个
           for d in ${{ matrix.devices }}; do
-            echo "CONFIG_TARGET_rtl9617c_generic_DEVICE_${d}=y" >> .config
+            echo "CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${d}=y" >> .config
           done
           make defconfig
+
           echo "===== 选中的设备 ====="
-          grep -E '^CONFIG_TARGET_rtl9617c_generic_DEVICE_' .config
+          grep -E '^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_' .config
+          got=$(grep -cE '^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_\w+=y' .config)
+          want=$(echo ${{ matrix.devices }} | wc -w)
+          echo "设备数: $got / 期望 $want"
+          [ "$got" -eq "$want" ] || { echo "ERROR: 机型数量不符，多机型配置没生效"; exit 1; }
+
+          grep -q '^CONFIG_TARGET_MULTI_PROFILE=y' .config || { echo "ERROR: MULTI_PROFILE 未生效"; exit 1; }
+          grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y' .config || { echo "ERROR: PER_DEVICE_ROOTFS 未生效"; exit 1; }
+
           echo "===== ccache ====="
-          grep -E '^CONFIG_CCACHE' .config || echo "警告: ccache 未启用"
+          grep -E '^CONFIG_(DEVEL|CCACHE)' .config || echo "警告: ccache 未启用"
+          grep -q '^CONFIG_CCACHE=y' .config || { echo "ERROR: ccache 未启用"; exit 1; }
+
           echo "===== ssr-plus / mosdns 状态（应为空）====="
           grep -E '^CONFIG_PACKAGE_(luci-app-ssr-plus|mosdns|luci-app-mosdns)=y' .config \
             && { echo "ERROR: ssr-plus/mosdns 仍被启用"; exit 1; } || echo "OK: 未启用"
