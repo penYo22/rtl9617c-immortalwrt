@@ -136,15 +136,14 @@ jobs:
              package/shellcrash/files/shellcrash.init
           chmod +x package/shellcrash/files/shellcrash.init
 
-          # 内核不放进包（10MB，每次 apk upgrade 都要重下），改走 files/ 注入，
-          # 由 keep.d 在 sysupgrade 时保留，升级后不用重新下载
-          mkdir -p files/etc/ShellCrash
-          curl -fsSL --retry 3 -o files/etc/ShellCrash/CrashCore.tar.gz \
+          # 内核随包发布，apk 可单独装到任意同架构设备，无需联网下载
+          mkdir -p package/shellcrash/files/core
+          curl -fsSL --retry 3 -o package/shellcrash/files/core/CrashCore.tar.gz \
             "https://raw.githubusercontent.com/juewuy/ShellCrash/dev/bin/meta/clash-linux-arm64.tar.gz"
 
           echo "===== 包内容 ====="
           ls package/shellcrash/files/program | head -20
-          du -sh package/shellcrash/files/program files/etc/ShellCrash
+          du -sh package/shellcrash/files/program package/shellcrash/files/core
           echo "===== 校验包定义存在 ====="
           ls -l package/shellcrash/Makefile package/shellcrash/files/setup.sh \
                 package/shellcrash/files/keep.d package/shellcrash/files/96-shellcrash
@@ -201,16 +200,24 @@ jobs:
           echo "=== 生成的 apk ==="
           find bin -name 'shellcrash*.apk' | head -5
           find bin -name 'shellcrash*.apk' | grep -q . || { echo "ERROR: shellcrash apk 未生成"; exit 1; }
-          echo "=== 装进 rootfs 的文件 ==="
-          ls -l build_dir/target-*/root-*/etc/init.d/shellcrash 2>/dev/null | head -2 || true
-          ls -l build_dir/target-*/root-*/lib/upgrade/keep.d/shellcrash 2>/dev/null | head -2 || true
-          ls -d build_dir/target-*/root-*/etc/ShellCrash 2>/dev/null | head -2 || true
+
+          echo "=== 是否装进镜像 ==="
+          if grep -qh '^shellcrash' bin/targets/rtl9617c/generic/*.manifest 2>/dev/null; then
+            grep -h '^shellcrash' bin/targets/rtl9617c/generic/*.manifest | head -3
+            echo "manifest 命中"
+          elif find build_dir -path '*root-*/etc/ShellCrash/start.sh' 2>/dev/null | grep -q .; then
+            echo "rootfs 命中"
+          else
+            echo "ERROR: shellcrash 未装进镜像"; exit 1
+          fi
 
       - name: Collect images
         if: always()
         run: |
           mkdir -p out
           find bin/targets -type f \( -name '*.itb' -o -name 'sha256sums' -o -name '*.manifest' \) -exec cp {} out/ \; 2>/dev/null || true
+          # 单独发布的 shellcrash 插件（apk）
+          find bin/packages -name 'shellcrash*.apk' -exec cp {} out/ \; 2>/dev/null || true
           ls -lh out || true
 
       - name: Upload firmware
@@ -250,7 +257,8 @@ jobs:
         run: |
           mkdir -p dist
           find artifacts -name '*.itb' -exec cp {} dist/ \;
-          echo "共 $(ls dist/*.itb 2>/dev/null | wc -l) 个镜像"
+          find artifacts -name '*.apk' -exec cp {} dist/ \; 2>/dev/null || true
+          echo "镜像 $(ls dist/*.itb 2>/dev/null | wc -l) 个，插件 apk $(ls dist/*.apk 2>/dev/null | wc -l) 个"
           ls -lh dist
 
       - name: Compose release notes
@@ -282,6 +290,19 @@ jobs:
             echo ""
             echo "</details>"
             echo ""
+            echo "### ShellCrash 插件（可单独安装，不依赖本固件）"
+            echo ""
+            for f in dist/*.apk; do
+              [ -e "$f" ] && echo "- \`$(basename "$f")\` — $(du -h "$f" | cut -f1)，已内置 mihomo arm64 内核"
+            done
+            echo ""
+            echo '```sh'
+            echo '# 装到任意 aarch64_cortex-a53 的 ImmortalWrt/OpenWrt 上：'
+            echo 'apk add --allow-untrusted ./shellcrash-1.9.4-r1.apk'
+            echo '# 卸载（保留 /etc/ShellCrash 下的用户配置）：'
+            echo 'apk del shellcrash'
+            echo '```'
+            echo ""
             echo "### 说明"
             echo ""
             echo "- **已排除** \`luci-app-ssr-plus\` 与 \`mosdns\` / \`luci-app-mosdns\`：feed 层删除 + \`.config\` 显式关闭 + 编译前断言校验"
@@ -298,7 +319,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="rtl9617c-$(date +%Y%m%d)-r${{ github.run_number }}"
-          gh release create "$tag" dist/*.itb \
+          assets=$(ls dist/*.itb dist/*.apk 2>/dev/null)
+          gh release create "$tag" $assets \
             --repo "${{ github.repository }}" \
             --title "RTL9617C ImmortalWrt ${tag}" \
             --notes-file notes.md
