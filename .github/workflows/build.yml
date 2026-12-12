@@ -168,6 +168,7 @@ jobs:
 
           grep -q '^CONFIG_TARGET_MULTI_PROFILE=y' .config || { echo "ERROR: MULTI_PROFILE 未生效"; exit 1; }
           grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y' .config || { echo "ERROR: PER_DEVICE_ROOTFS 未生效"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_shellcrash=y' .config || { echo "ERROR: shellcrash 包未被选中"; exit 1; }
 
           echo "===== ccache ====="
           grep -E '^CONFIG_(DEVEL|CCACHE)' .config || echo "警告: ccache 未启用"
@@ -194,6 +195,16 @@ jobs:
         run: |
           set -o pipefail
           make -j$(nproc) 2>&1 | tee build.log
+
+      - name: Verify shellcrash packaging
+        run: |
+          echo "=== 生成的 apk ==="
+          find bin -name 'shellcrash*.apk' | head -5
+          find bin -name 'shellcrash*.apk' | grep -q . || { echo "ERROR: shellcrash apk 未生成"; exit 1; }
+          echo "=== 装进 rootfs 的文件 ==="
+          ls -l build_dir/target-*/root-*/etc/init.d/shellcrash 2>/dev/null | head -2 || true
+          ls -l build_dir/target-*/root-*/lib/upgrade/keep.d/shellcrash 2>/dev/null | head -2 || true
+          ls -d build_dir/target-*/root-*/etc/ShellCrash 2>/dev/null | head -2 || true
 
       - name: Collect images
         if: always()
