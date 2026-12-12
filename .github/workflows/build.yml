@@ -41,6 +41,7 @@ jobs:
             devices: >-
               tianyi_tyfza1_2p5g tianyi_tyfza1_2p5g_asic
               tianyi_tyfza1_4ge tianyi_tyfza1_4ge_asic
+              tianyi_tyfca1_2p5g
 
     steps:
       - name: Free disk space
