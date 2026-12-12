@@ -121,40 +121,33 @@ jobs:
       - name: Install feeds
         run: ./scripts/feeds install -a
 
-      - name: Inject ShellCrash (scripts + mihomo core + first-boot init)
+      - name: Stage ShellCrash package
         run: |
           set -e
-          # ShellCrash 没有 OpenWrt 包定义，只能走 files/ 注入
+          # 上游只有 tar.gz，没有包定义；这里把它解成 package/shellcrash 的源
           curl -fsSL --retry 3 -o /tmp/ShellCrash.tar.gz \
             "https://raw.githubusercontent.com/juewuy/ShellCrash/dev/ShellCrash.tar.gz"
-          mkdir -p files/etc/ShellCrash
-          tar -zxf /tmp/ShellCrash.tar.gz -C files/etc/ShellCrash
 
-          # 预置 mihomo(meta) arm64 内核，开机即用、无需联网下载
+          mkdir -p package/shellcrash/files/program
+          tar -zxf /tmp/ShellCrash.tar.gz -C package/shellcrash/files/program
+
+          # 启动脚本直接取官方的 procd 版本，随包一起升级
+          cp package/shellcrash/files/program/starts/shellcrash.procd \
+             package/shellcrash/files/shellcrash.init
+          chmod +x package/shellcrash/files/shellcrash.init
+
+          # 内核不放进包（10MB，每次 apk upgrade 都要重下），改走 files/ 注入，
+          # 由 keep.d 在 sysupgrade 时保留，升级后不用重新下载
+          mkdir -p files/etc/ShellCrash
           curl -fsSL --retry 3 -o files/etc/ShellCrash/CrashCore.tar.gz \
             "https://raw.githubusercontent.com/juewuy/ShellCrash/dev/bin/meta/clash-linux-arm64.tar.gz"
 
-          chmod +x files/etc/ShellCrash/start.sh files/etc/ShellCrash/menu.sh || true
-          chmod +x files/etc/ShellCrash/starts/*.sh files/etc/ShellCrash/menus/*.sh 2>/dev/null || true
-          chmod +x files/etc/ShellCrash/libs/*.sh 2>/dev/null || true
-
-          # 首次启动执行 init.sh：生成 /etc/init.d/shellcrash 并启用自启
-          mkdir -p files/etc/uci-defaults
-          cat > files/etc/uci-defaults/96-shellcrash <<'UCI'
-          #!/bin/sh
-          CRASHDIR=/etc/ShellCrash
-          export CRASHDIR
-          version=$(cat "$CRASHDIR/version" 2>/dev/null)
-          my_alias=crash
-          . "$CRASHDIR/init.sh" >/dev/null 2>&1
-          [ -x /etc/init.d/shellcrash ] && /etc/init.d/shellcrash enable
-          exit 0
-          UCI
-          chmod +x files/etc/uci-defaults/96-shellcrash
-
-          echo "===== ShellCrash 预置结果 ====="
-          ls files/etc/ShellCrash | head -20
-          du -sh files/etc/ShellCrash
+          echo "===== 包内容 ====="
+          ls package/shellcrash/files/program | head -20
+          du -sh package/shellcrash/files/program files/etc/ShellCrash
+          echo "===== 校验包定义存在 ====="
+          ls -l package/shellcrash/Makefile package/shellcrash/files/setup.sh \
+                package/shellcrash/files/keep.d package/shellcrash/files/96-shellcrash
 
       - name: Generate .config
         run: |
