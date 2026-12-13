@@ -196,6 +196,12 @@ jobs:
             || { echo "ERROR: luci-i18n-base-zh-cn 未被选中，语言下拉不会出现中文"; exit 1; }
           echo "已选中的中文翻译包: $(grep -c '^CONFIG_PACKAGE_luci-i18n-.*-zh-cn=y' .config) 个"
 
+          echo "===== Dynamic DNS（应为空）====="
+          if grep -qE '^CONFIG_PACKAGE_(luci-app-ddns|ddns-scripts|ddns-scripts-services)=y' .config; then
+            echo "ERROR: ddns 相关包仍被启用"; exit 1
+          fi
+          echo "OK: 未包含 ddns"
+
       - name: Upload used .config
         uses: actions/upload-artifact@v4
         with:
