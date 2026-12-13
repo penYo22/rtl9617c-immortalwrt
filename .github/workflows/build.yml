@@ -188,6 +188,14 @@ jobs:
             || { echo "ERROR: CONFIG_FEED_nikki 必须为 m，否则设备 apk update 会 404"; exit 1; }
           echo "OK: nikki feed 不会写入设备软件源"
 
+          echo "===== 中文语言包 ====="
+          grep -q '^CONFIG_LUCI_LANG_zh_Hans=y' .config \
+            || { echo "ERROR: CONFIG_LUCI_LANG_zh_Hans 未启用，LuCI 只有英文"; exit 1; }
+          # 这一条能验证 LUCI_LANG 确实驱动了 i18n 包（i18n 包是 HIDDEN，只能靠 default 选中）
+          grep -q '^CONFIG_PACKAGE_luci-i18n-base-zh-cn=y' .config \
+            || { echo "ERROR: luci-i18n-base-zh-cn 未被选中，语言下拉不会出现中文"; exit 1; }
+          echo "已选中的中文翻译包: $(grep -c '^CONFIG_PACKAGE_luci-i18n-.*-zh-cn=y' .config) 个"
+
       - name: Upload used .config
         uses: actions/upload-artifact@v4
         with:
