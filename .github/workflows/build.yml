@@ -123,6 +123,18 @@ jobs:
       - name: Install feeds
         run: ./scripts/feeds install -a
 
+      - name: Patch apk feed sources
+        run: |
+          # rtl9617c 是第三方 target，downloads.immortalwrt.org 上没有它的
+          # targets/rtl9617c/generic/packages/packages.adb（实测 404），
+          # 留着会让设备上 apk update 直接报错。这里把该行改成注释再写进 distfeeds.list。
+          # 只影响构建产物，不改其它 target 的语义。
+          sed -i "s|echo '%U/targets/%S/packages/packages\.adb';|echo '# %U/targets/%S/packages/packages.adb';|" include/feeds.mk
+          grep -q "echo '# %U/targets/%S/packages/packages.adb'" include/feeds.mk \
+            || { echo "ERROR: apk 源 patch 未生效"; exit 1; }
+          echo "--- FeedSourcesAppendAPK 现状 ---"
+          sed -n '/define FeedSourcesAppendAPK/,/^endef/p' include/feeds.mk
+
       - name: Preserve nikki config across sysupgrade
         run: |
           # /etc/nikki 不在任何 /lib/upgrade/keep.d 里，刷固件时会被丢掉；
@@ -238,7 +250,10 @@ jobs:
       - name: Compose release notes
         run: |
           cfg=$(ls artifacts/config-*/.config 2>/dev/null | head -1)
-          n=$( [ -n "$cfg" ] && grep -c '^CONFIG_PACKAGE_.*=y' "$cfg" || echo 0 )
+          # 只保留真正的包名：过滤 luci-app-passwall_INCLUDE_Xxx 这类编译子选项符号
+          pkgs=$( [ -n "$cfg" ] && grep '^CONFIG_PACKAGE_.*=y' "$cfg" \
+                    | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | grep -v '_INCLUDE_' | sort || true )
+          n=$(printf '%s\n' "$pkgs" | grep -c . || true)
           echo "找到 .config: ${cfg:-无} / 包数: $n"
           [ "$n" -gt 0 ] || { echo "ERROR: 插件清单为空，拒绝发布"; exit 1; }
           {
@@ -259,7 +274,7 @@ jobs:
             echo "<details><summary>展开完整清单</summary>"
             echo ""
             echo '```'
-            [ -n "$cfg" ] && grep '^CONFIG_PACKAGE_.*=y' "$cfg" | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort || true
+            printf '%s\n' "$pkgs"
             echo '```'
             echo ""
             echo "</details>"
