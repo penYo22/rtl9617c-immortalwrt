@@ -32,9 +32,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 只编 PT1570-H10-CU 一台
-          - shard: pt1570-cu
-            devices: youhua_pt1570_h10_cu_2p5g
+          # 只编 PT1570-H10-CT 一台（上游 master 已含 CT 变体）
+          - shard: pt1570-ct
+            devices: youhua_pt1570_h10_ct_2p5g
 
     steps:
       - name: Free disk space
@@ -87,22 +87,26 @@ jobs:
           restore-keys: |
             ccache-${{ matrix.shard }}-
 
+      - name: Add OpenClash package
+        run: |
+          # OpenClash 不在任何官方 feed 里，直接从上游仓库取 luci-app-openclash
+          git clone --depth=1 -b master \
+            https://github.com/vernesong/OpenClash.git /tmp/OpenClash
+          cp -r /tmp/OpenClash/luci-app-openclash package/
+          test -f package/luci-app-openclash/Makefile \
+            || { echo "ERROR: OpenClash 包未就位"; exit 1; }
+          grep -q 'PKG_NAME:=luci-app-openclash' package/luci-app-openclash/Makefile \
+            || { echo "ERROR: OpenClash Makefile 异常"; exit 1; }
+          echo "OpenClash $(grep -m1 '^PKG_VERSION:=' package/luci-app-openclash/Makefile)"
+
       - name: Update feeds and pull submodules
         run: |
-          # 追加 Nikki 第三方 feed（mihomo-meta 内核 + nikki + luci-app-nikki）
-          # 必须写 ;main：feeds 对 src-git 默认拉 master，而该仓库只有 main
-          grep -q '^src-git nikki ' feeds.conf.default || \
-            echo 'src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main' >> feeds.conf.default
           ./scripts/feeds update -a
           # rtl9617c-packages 下的包全部是 git submodule，必须显式拉取
           git -C feeds/rtl9617c submodule update --init --recursive --depth 1
           ls feeds/rtl9617c/rtl9617c-pon-control >/dev/null
           ls feeds/rtl9617c/rtl9617c-pe-offload >/dev/null
-          # nikki feed 完整性检查（缺一个都说明 feed 没拉到）
-          ls feeds/nikki/nikki/Makefile >/dev/null
-          ls feeds/nikki/luci-app-nikki/Makefile >/dev/null
-          ls feeds/nikki/mihomo-meta/Makefile >/dev/null
-          echo "nikki feed OK"
+          echo "rtl9617c feed OK"
 
       - name: Remove ssrplus+ and mosdns from feeds
         run: |
@@ -135,12 +139,12 @@ jobs:
           echo "--- FeedSourcesAppendAPK 现状 ---"
           sed -n '/define FeedSourcesAppendAPK/,/^endef/p' include/feeds.mk
 
-      - name: Preserve nikki config across sysupgrade
+      - name: Preserve OpenClash config across sysupgrade
         run: |
-          # /etc/nikki 不在任何 /lib/upgrade/keep.d 里，刷固件时会被丢掉；
-          # 这里把保留规则打进 base-files，用户升级后配置和规则集还在
+          # /etc/openclash 不在任何 /lib/upgrade/keep.d 里，刷固件时会被丢掉；
+          # 这里把保留规则打进 base-files，用户升级后订阅和规则集还在
           conf=package/base-files/files/etc/sysupgrade.conf
-          grep -q '^/etc/nikki/' "$conf" || echo '/etc/nikki/' >> "$conf"
+          grep -q '^/etc/openclash/' "$conf" || echo '/etc/openclash/' >> "$conf"
           tail -3 "$conf"
 
       - name: Generate .config
@@ -171,22 +175,19 @@ jobs:
           grep -E '^CONFIG_PACKAGE_(luci-app-ssr-plus|mosdns|luci-app-mosdns)=y' .config \
             && { echo "ERROR: ssr-plus/mosdns 仍被启用"; exit 1; } || echo "OK: 未启用"
 
-          echo "===== nikki / mihomo 状态 ====="
-          grep -E '^CONFIG_PACKAGE_(luci-app-nikki|nikki|mihomo-meta|yq|kmod-dummy|ip-full)=y' .config
-          for s in luci-app-nikki nikki mihomo-meta yq kmod-dummy ip-full; do
+          echo "===== OpenClash 依赖链 ====="
+          grep -E '^CONFIG_PACKAGE_(luci-app-openclash|dnsmasq-full|ruby|ruby-yaml|kmod-tun|kmod-inet-diag|ip-full|bash|unzip|ca-bundle)=y' .config
+          for s in luci-app-openclash dnsmasq-full ruby ruby-yaml kmod-tun kmod-inet-diag ip-full bash unzip ca-bundle; do
             grep -q "^CONFIG_PACKAGE_${s}=y" .config \
-              || { echo "ERROR: 缺少包 $s（nikki 依赖链没解析成功）"; exit 1; }
+              || { echo "ERROR: 缺少包 $s（OpenClash 依赖链没解析成功）"; exit 1; }
           done
-          if grep -q '^CONFIG_PACKAGE_mihomo-alpha=y' .config; then
-            echo "ERROR: 同时选中了 mihomo-alpha，与 mihomo-meta 冲突"; exit 1
-          fi
-          echo "OK: nikki 依赖链完整"
+          echo "OK: OpenClash 依赖链完整"
 
-          echo "===== apk 源开关（应为 m，避免 404 源进 distfeeds.list）====="
-          grep -E '^CONFIG_FEED_(nikki|rtl9617c|video)=' .config || true
-          grep -q '^CONFIG_FEED_nikki=m' .config \
-            || { echo "ERROR: CONFIG_FEED_nikki 必须为 m，否则设备 apk update 会 404"; exit 1; }
-          echo "OK: nikki feed 不会写入设备软件源"
+          echo "===== 确认 nikki / mihomo 已彻底移除 ====="
+          if grep -qE '^CONFIG_PACKAGE_(luci-app-nikki|nikki|mihomo-meta|mihomo-alpha)=y' .config; then
+            echo "ERROR: nikki/mihomo 仍在配置里，与 OpenClash 冲突"; exit 1
+          fi
+          echo "OK: 无 nikki / mihomo"
 
           echo "===== 中文语言包 ====="
           grep -q '^CONFIG_LUCI_LANG_zh_Hans=y' .config \
@@ -303,7 +304,8 @@ jobs:
             echo ""
             echo "- **已排除** \`luci-app-ssr-plus\` 与 \`mosdns\` / \`luci-app-mosdns\`：feed 层删除 + \`.config\` 显式关闭 + 编译前断言校验"
             echo "- 管理地址 \`http://192.168.1.1\`，用户 \`root\`，密码空"
-            echo "- \`PT1570-H10-CT\` 不在上游机型列表（上游只有 CU），刷 CU 固件需 \`sysupgrade -F\`"
+            echo "- 本镜像为 \`PT1570-H10-CT\` 专用 profile（上游 master 已含 CT 变体），**不可**刷到 CU 机型"
+            echo "- 透明代理为 \`luci-app-openclash\`（已移除 nikki / mihomo / ssr-plus / mosdns）"
             echo "- 每台机器有两个镜像：\`*-initramfs-recovery.itb\`（U-Boot TFTP 救援）与 \`*-squashfs-sysupgrade.itb\`（正式刷机）"
           } > notes.md
           echo "--- notes.md 预览 ---"
