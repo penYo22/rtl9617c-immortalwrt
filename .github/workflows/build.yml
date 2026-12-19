@@ -99,6 +99,19 @@ jobs:
             || { echo "ERROR: OpenClash Makefile 异常"; exit 1; }
           echo "OpenClash $(grep -m1 '^PKG_VERSION:=' package/luci-app-openclash/Makefile)"
 
+      - name: Add CloudflareSpeedTest package
+        run: |
+          # CF 优选 LuCI 插件（stevenjoezhang fork，1.21.0），核心二进制首次运行自动下载
+          git clone --depth=1 -b main \
+            https://github.com/stevenjoezhang/luci-app-cloudflarespeedtest.git /tmp/cfst
+          cp -r /tmp/cfst package/luci-app-cloudflarespeedtest
+          rm -rf package/luci-app-cloudflarespeedtest/.git
+          test -f package/luci-app-cloudflarespeedtest/Makefile \
+            || { echo "ERROR: CF 优选包未就位"; exit 1; }
+          grep -q 'PKG_NAME:=luci-app-cloudflarespeedtest' package/luci-app-cloudflarespeedtest/Makefile \
+            || { echo "ERROR: CF 优选 Makefile 异常"; exit 1; }
+          echo "CF 优选 $(grep -m1 '^PKG_VERSION:=' package/luci-app-cloudflarespeedtest/Makefile)"
+
       - name: Update feeds and pull submodules
         run: |
           ./scripts/feeds update -a
