@@ -142,8 +142,8 @@ jobs:
 
       - name: Patch apk feed sources
         run: |
-          # rtl9617c 是第三方 target，downloads.immortalwrt.org 上没有它的
-          # targets/rtl9617c/generic/packages/packages.adb（实测 404），
+          # taurus（原 rtl9617c）是第三方 target，downloads.immortalwrt.org 上没有它的
+          # targets/taurus/generic/packages/packages.adb（实测 404），
           # 留着会让设备上 apk update 直接报错。这里把该行改成注释再写进 distfeeds.list。
           # 只影响构建产物，不改其它 target 的语义。
           sed -i "s|echo '%U/targets/%S/packages/packages\.adb';|echo '# %U/targets/%S/packages/packages.adb';|" include/feeds.mk
@@ -166,13 +166,13 @@ jobs:
           # 多机型要用 TARGET_DEVICE_<conf>_DEVICE_<name> 这个符号；
           # TARGET_<conf>_DEVICE_<name> 是 choice 里的单选符号，写多个只会剩最后一个
           for d in ${{ matrix.devices }}; do
-            echo "CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${d}=y" >> .config
+            echo "CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_${d}=y" >> .config
           done
           make defconfig
 
           echo "===== 选中的设备 ====="
-          grep -E '^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_' .config
-          got=$(grep -cE '^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_\w+=y' .config)
+          grep -E '^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_' .config
+          got=$(grep -cE '^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_\w+=y' .config)
           want=$(echo ${{ matrix.devices }} | wc -w)
           echo "设备数: $got / 期望 $want"
           [ "$got" -eq "$want" ] || { echo "ERROR: 机型数量不符，多机型配置没生效"; exit 1; }
@@ -295,7 +295,7 @@ jobs:
             echo ""
             echo "- 上游：\`crysister/rtl9617c-immortalwrt\` master（构建时已 \`merge-upstream\` 同步）"
             echo "- 构建：run #${{ github.run_number }}，commit \`${{ github.sha }}\`"
-            echo "- 目标：\`rtl9617c/generic\`，共 $(( $(ls dist/*.itb 2>/dev/null | wc -l) / 2 )) 个机型"
+            echo "- 目标：\`taurus/generic\`（原 rtl9617c，上游已改名），共 $(( $(ls dist/*.itb 2>/dev/null | wc -l) / 2 )) 个机型"
             echo ""
             echo "### 镜像"
             echo ""
