@@ -64,6 +64,7 @@
 #define FE_REORDER_ATTR2		0x8c
 #define FE_REORDER_ID			0x90
 #define FE_PPPOE_HLEN			8
+#define FE_L2TM_ES_CTRL_BITS		(BIT(11) | BIT(12) | BIT(13))
 
 static const unsigned int rtl_fe_saved_regs[] = {
 	RTL_FE_BUCKET_CFG, RTL_FE_HASH_BASE_HIGH, RTL_FE_HASH_BASE_LOW,
@@ -81,7 +82,7 @@ static const unsigned int rtl_fe_saved_regs[] = {
 	RTL_FE_KEY_PROFILE(7), RTL_FE_HS_DEFAULT_ACTION_0,
 	RTL_FE_ACTION_GROUP(0), RTL_FE_ACTION_GROUP(1), RTL_FE_ACTION_GROUP(2),
 	RTL_FE_ACTION_GROUP(3), RTL_FE_ACTION_GROUP(4),
-	RTL_L2TM_ES_CTRL, RTL_L2TM_ES_SCH_CFG0(13), RTL_L2TM_ES_VOQ3_0_W(13),
+	RTL_L2TM_ES_SCH_CFG0(13), RTL_L2TM_ES_VOQ3_0_W(13),
 	RTL_NI_GLB_NIRX_L3FE_DEMUX_CFG0,
 	RTL_FE_TPID0, RTL_FE_TPID1, RTL_FE_PP_TPID_CTRL,
 	RTL_FE_PE_PPPOE_CFG, RTL_FE_PPP_PROTOCOL1, RTL_FE_CONTROL,
@@ -117,7 +118,7 @@ struct rtl_fe_port *rtl_fe_port_find(struct rtl_fe *fe, struct net_device *netde
 	return NULL;
 }
 
-static struct rtl_fe_flow *rtl_fe_flow_find(struct rtl_fe *fe, unsigned long cookie)
+struct rtl_fe_flow *rtl_fe_flow_find(struct rtl_fe *fe, unsigned long cookie)
 {
 	return rhashtable_lookup_fast(&fe->cookies, &cookie, rtl_fe_flow_params);
 }
@@ -132,6 +133,19 @@ static bool rtl_fe_wifi_client(const struct rtl_fe_port *port)
 #endif
 }
 
+static bool rtl_fe_wifi_port_routed(const struct rtl_fe_port *port)
+{
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
+	const struct wireless_dev *wdev = port->netdev->ieee80211_ptr;
+
+	return wdev &&
+	       (wdev->iftype == NL80211_IFTYPE_STATION ||
+		(wdev->iftype == NL80211_IFTYPE_AP_VLAN && wdev->use_4addr));
+#else
+	return false;
+#endif
+}
+
 static struct rtl_fe_wifi_peer *rtl_fe_wifi_peer(struct rtl_fe *fe,
 						 struct rtl_fe_port *port,
 						 const u8 *address)
@@ -140,7 +154,7 @@ static struct rtl_fe_wifi_peer *rtl_fe_wifi_peer(struct rtl_fe *fe,
 
 	list_for_each_entry(peer, &fe->wifi_peers, list)
 		if (peer->port == port &&
-		    (rtl_fe_wifi_client(port) ||
+		    (rtl_fe_wifi_port_routed(port) ||
 		     ether_addr_equal(peer->address, address)))
 			return peer;
 	return NULL;
@@ -213,12 +227,17 @@ static int rtl_fe_save(struct rtl_fe *fe)
 	for (i = 0; i < FE_LAN_PORTS; i++)
 		fe->lan_saved[i] = rtl_fe_read(fe, RTL_NI_PORT_RX_CTRL(i));
 	fe->xge_saved = rtl_fe_read(fe, RTL_NI_XGE_BYPASS_CFG);
+	fe->l2tm_es_ctrl_saved = rtl_fe_read(fe, RTL_L2TM_ES_CTRL) &
+				 FE_L2TM_ES_CTRL_BITS;
 
-	ret = rtl_fe_indirect(fe, RTL_L2FE_PP_IPPB_ACCESS,
-			      RTL_NI_INDIRECT_ACCESS | FE_SOURCE_WIFI);
+	ret = rtl_ne_ind_read_desc(fe->ind, RTL_NE_IND_L2FE_IPPB,
+				   RTL_L2FE_PP_IPPB_ACCESS,
+				   RTL_NI_INDIRECT_ACCESS | FE_SOURCE_WIFI,
+				   RTL_NI_INDIRECT_BUSY,
+				   RTL_L2FE_PP_IPPB_DATA,
+				   &fe->wifi_ippb_saved, 1);
 	if (ret)
 		return ret;
-	fe->wifi_ippb_saved = rtl_fe_read(fe, RTL_L2FE_PP_IPPB_DATA);
 
 	ret = rtl_fe_mask_read(fe, RTL_FE_MASK_L3, fe->mask_saved);
 	if (ret)
@@ -243,7 +262,7 @@ static int rtl_fe_save(struct rtl_fe *fe)
 			return ret;
 	}
 	rtl_fe_save_dual_hdr(fe);
-	fe->prepared = true;
+	WRITE_ONCE(fe->prepared, true);
 	return 0;
 }
 
@@ -368,28 +387,35 @@ static int rtl_fe_prepare(struct rtl_fe *fe)
 	int ret;
 
 	fe->napt6_active = rtl_fe_napt6_mode_enabled();
-	fe->dual_hdr_active = rtl_fe_tunnel_flow_enabled();
 	ret = rtl_fe_save(fe);
 	if (ret) {
 		fe->napt6_active = false;
-		fe->dual_hdr_active = false;
 		return ret;
 	}
 
-	rtl_fe_write(fe, RTL_L2FE_PP_IPPB_DATA,
-		     (fe->wifi_ippb_saved & ~63U) | FE_SOURCE_WIFI);
-	ret = rtl_fe_indirect(fe, RTL_L2FE_PP_IPPB_ACCESS,
-			      RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE |
-			      FE_SOURCE_WIFI);
-	if (ret)
-		return ret;
+	{
+		u32 ippb = (fe->wifi_ippb_saved & ~63U) | FE_SOURCE_WIFI;
+
+		ret = rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L2FE_IPPB,
+					    RTL_L2FE_PP_IPPB_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE |
+					    FE_SOURCE_WIFI,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_PP_IPPB_DATA, &ippb, 1);
+		if (ret)
+			return ret;
+	}
 
 	rtl_fe_rmw(fe, RTL_FE_PP_SPCL_PKT_DET_CFG, 0,
 		   RTL_FE_PP_SPCL_L4_CSUM_CHK_EN);
 	rtl_fe_rmw(fe, RTL_FE_CONTROL, FE_CONTROL_ENABLE, 0);
 	rtl_fe_dma_tables(fe, lower_32_bits(fe->dma),
 			  (upper_32_bits(fe->dma) & 0xff) | 2);
-	ret = rtl_fe_indirect(fe, RTL_FE_SYNC_CMD, 1);
+	ret = rtl_ne_ind_exec_timeout(fe->ind, RTL_NE_IND_L3FE_SYNC,
+				      RTL_FE_SYNC_CMD, 1,
+				      RTL_NI_INDIRECT_BUSY_LOW,
+				      RTL_NE_IND_SLOW_TIMEOUT_US);
 	if (ret)
 		return ret;
 
@@ -468,74 +494,78 @@ static int rtl_fe_prepare(struct rtl_fe *fe)
 static int rtl_fe_restore(struct rtl_fe *fe)
 {
 	unsigned int i, side;
-	int ret;
+	int ret = 0, err;
 
 	if (!fe->prepared)
 		return 0;
 
 	rtl_fe_rmw(fe, RTL_FE_CONTROL, FE_CONTROL_ENABLE, 0);
 	rtl_fe_write(fe, RTL_FE_HS_CACHE_MISC, 0);
-	ret = rtl_fe_indirect(fe, RTL_FE_SYNC_CMD, 1);
-	if (ret)
-		return ret;
+	err = rtl_ne_ind_exec_timeout(fe->ind, RTL_NE_IND_L3FE_SYNC,
+				      RTL_FE_SYNC_CMD, 1,
+				      RTL_NI_INDIRECT_BUSY_LOW,
+				      RTL_NE_IND_SLOW_TIMEOUT_US);
+	if (err && !ret)
+		ret = err;
 
-	rtl_fe_write(fe, RTL_L2FE_PP_IPPB_DATA, fe->wifi_ippb_saved);
-	ret = rtl_fe_indirect(fe, RTL_L2FE_PP_IPPB_ACCESS,
-			      RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE |
-			      FE_SOURCE_WIFI);
-	if (ret)
-		return ret;
+	err = rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L2FE_IPPB,
+				    RTL_L2FE_PP_IPPB_ACCESS,
+				    RTL_NI_INDIRECT_ACCESS |
+				    RTL_NI_INDIRECT_WRITE | FE_SOURCE_WIFI,
+				    RTL_NI_INDIRECT_BUSY,
+				    RTL_L2FE_PP_IPPB_DATA,
+				    &fe->wifi_ippb_saved, 1);
+	if (err && !ret)
+		ret = err;
 
 	for (i = 0; i < FE_CAM_PROTOCOLS; i++) {
-		ret = rtl_fe_cam_protocol_put(fe, &fe->protocol_cam[i]);
-		if (ret)
-			return ret;
+		err = rtl_fe_cam_protocol_put(fe, &fe->protocol_cam[i]);
+		if (err && !ret)
+			ret = err;
 	}
 
 	for (i = 0; i < FE_LPB_ENTRIES; i++) {
-		ret = rtl_fe_classifier_write(fe, FE_CLASSIFIER_BASE + 4 * i,
+		err = rtl_fe_classifier_write(fe, FE_CLASSIFIER_BASE + 4 * i,
 					      fe->classifier_saved[i]);
-		if (ret)
-			return ret;
+		if (err && !ret)
+			ret = err;
 	}
 
-	ret = rtl_fe_mask_write(fe, RTL_FE_MASK_L3, fe->mask_saved);
-	if (ret)
-		return ret;
+	err = rtl_fe_mask_write(fe, RTL_FE_MASK_L3, fe->mask_saved);
+	if (err && !ret)
+		ret = err;
 	for (i = 0; i < FE_WIFI_MASKS; i++) {
-		ret = rtl_fe_mask_write(fe, rtl_fe_wifi_masks[i],
+		err = rtl_fe_mask_write(fe, rtl_fe_wifi_masks[i],
 					fe->wifi_mask_saved[i]);
-		if (ret)
-			return ret;
+		if (err && !ret)
+			ret = err;
 	}
 	for (i = 0; i < ARRAY_SIZE(rtl_fe_bridge_masks); i++) {
-		ret = rtl_fe_mask_write(fe, rtl_fe_bridge_masks[i],
+		err = rtl_fe_mask_write(fe, rtl_fe_bridge_masks[i],
 					fe->bridge_mask_saved[i]);
-		if (ret)
-			return ret;
+		if (err && !ret)
+			ret = err;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(rtl_fe_saved_regs); i++)
 		rtl_fe_write(fe, rtl_fe_saved_regs[i], fe->saved[i]);
-	if (fe->dual_hdr_active) {
-		for (side = 0; side < FE_LPB_SIDES; side++)
-			rtl_fe_write(fe,
-				     RTL_FE_LPB_TABLE(RTL_FE_LPB_CLS_INDEX,
-						      side),
-				     fe->lpb3_saved[side]);
-		rtl_fe_write(fe, RTL_FE_PP_DUAL_DOS_EN, fe->dual_dos_saved);
-		rtl_fe_write(fe, RTL_FE_L3PP_L2TP_SPORT, fe->l2tp_sport_saved);
-		fe->l2tp_alt_sport = 0;
-		fe->l2tp_alt_refs = 0;
-		fe->dual_hdr_active = false;
-	}
+	rtl_fe_rmw(fe, RTL_L2TM_ES_CTRL, FE_L2TM_ES_CTRL_BITS,
+		   fe->l2tm_es_ctrl_saved);
+	for (side = 0; side < FE_LPB_SIDES; side++)
+		rtl_fe_write(fe,
+			     RTL_FE_LPB_TABLE(RTL_FE_LPB_CLS_INDEX, side),
+			     fe->lpb3_saved[side]);
+	rtl_fe_write(fe, RTL_FE_PP_DUAL_DOS_EN, fe->dual_dos_saved);
+	rtl_fe_write(fe, RTL_FE_L3PP_L2TP_SPORT, fe->l2tp_sport_saved);
+	fe->l2tp_alt_sport = 0;
+	fe->l2tp_alt_refs = 0;
 	for (i = 0; i < FE_LAN_PORTS; i++)
 		rtl_fe_write(fe, RTL_NI_PORT_RX_CTRL(i), fe->lan_saved[i]);
 	rtl_fe_write(fe, RTL_NI_XGE_BYPASS_CFG, fe->xge_saved);
 	rtl_fe_read(fe, RTL_FE_HASH_BASE_LOW);
-	fe->prepared = false;
+	WRITE_ONCE(fe->prepared, false);
 	fe->napt6_active = false;
-	return 0;
+	return ret;
 }
 
 static int rtl_fe_smac_get(struct rtl_fe *fe, const u8 *address,
@@ -604,6 +634,10 @@ static bool rtl_fe_acct_equal(const struct rtl_fe_acct_chain *a,
 {
 	unsigned int i;
 
+	if (!a->count && !b->count)
+		return true;
+	if (!net_eq(read_pnet(&a->net), read_pnet(&b->net)))
+		return false;
 	if (a->count != b->count)
 		return false;
 	for (i = 0; i < a->count; i++)
@@ -866,6 +900,7 @@ static void rtl_fe_acct_resolve(struct net_device *base_dev,
 	memset(chain, 0, sizeof(*chain));
 	if (!base_dev)
 		return;
+	write_pnet(&chain->net, dev_net(base_dev));
 
 	rcu_read_lock();
 	matched_vlans = rtl_fe_acct_push_vlans_rcu(&cur, vlans, matched_vlans,
@@ -962,9 +997,10 @@ static void rtl_fe_acct_credit_dev(struct net_device *dev, u64 pkts, u64 bytes,
 static void rtl_fe_acct_credit_chain(const struct rtl_fe_acct_chain *chain,
 				     u64 pkts, u64 bytes, bool is_tx)
 {
+	struct net *net = read_pnet(&chain->net);
 	unsigned int i;
 
-	if (!chain->count || (!pkts && !bytes))
+	if (!chain->count || (!pkts && !bytes) || !net)
 		return;
 
 	rcu_read_lock();
@@ -972,7 +1008,7 @@ static void rtl_fe_acct_credit_chain(const struct rtl_fe_acct_chain *chain,
 	for (i = 0; i < chain->count; i++) {
 		struct net_device *dev;
 
-		dev = dev_get_by_index_rcu(&init_net, chain->devs[i].ifindex);
+		dev = dev_get_by_index_rcu(net, chain->devs[i].ifindex);
 		if (!dev)
 			continue;
 		rtl_fe_acct_credit_dev(dev, pkts, bytes, chain->devs[i].trim,
@@ -996,6 +1032,7 @@ static bool rtl_fe_tx_acct_poll_slot(struct rtl_fe *fe, unsigned int index,
 	u32 words[RTL_FE_COUNTER_WORDS], packets, pkt_delta;
 	u64 bytes, byte_delta;
 
+	lockdep_assert_held(&fe->acct_lock);
 	if (!intf->users || !intf->acct.count)
 		return false;
 	if (rtl_fe_counter_read(fe, index, words))
@@ -1026,6 +1063,7 @@ static bool rtl_fe_rx_acct_poll_slot(struct rtl_fe *fe, unsigned int index,
 	u32 words[RTL_FE_RX_COUNTER_WORDS], packets, pkt_delta;
 	u64 bytes, byte_delta;
 
+	lockdep_assert_held(&fe->acct_lock);
 	if (!rx->users || !rx->chain.count)
 		return false;
 	if (rtl_fe_rx_counter_read(fe, index, words))
@@ -1065,7 +1103,9 @@ static void rtl_fe_rx_acct_get(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 		rx = &fe->rx_acct[i];
 		if (rx->users) {
 			if (rtl_fe_acct_equal(&rx->chain, chain)) {
+				mutex_lock(&fe->acct_lock);
 				rx->users++;
+				mutex_unlock(&fe->acct_lock);
 				flow->rx_acct_idx = i;
 				flow->rx_acct_owned = true;
 				return;
@@ -1078,14 +1118,19 @@ static void rtl_fe_rx_acct_get(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 	if (!free_idx)
 		return;
 
-	rx = &fe->rx_acct[free_idx];
 	if (rtl_fe_rx_counter_read(fe, free_idx, words))
 		return;
+
+	rx = &fe->rx_acct[free_idx];
+	mutex_lock(&fe->acct_lock);
 	memset(rx, 0, sizeof(*rx));
 	rx->chain = *chain;
+	if (read_pnet(&rx->chain.net))
+		get_net(read_pnet(&rx->chain.net));
 	rx->rx_bytes_prev = ((u64)words[1] << 32) | words[0];
 	rx->rx_packets_prev = words[2] + words[3];
 	rx->users = 1;
+	mutex_unlock(&fe->acct_lock);
 	flow->rx_acct_idx = free_idx;
 	flow->rx_acct_owned = true;
 }
@@ -1094,20 +1139,26 @@ static void rtl_fe_rx_acct_put(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 {
 	struct rtl_fe_acct_delta delta;
 	struct rtl_fe_rx_acct *rx;
+	struct net *net = NULL;
 	unsigned int idx = flow->rx_acct_idx;
 
 	if (!flow->rx_acct_owned || !idx || idx >= FE_INTERFACES)
 		return;
 
+	mutex_lock(&fe->acct_lock);
 	rx = &fe->rx_acct[idx];
 	if (rx->users == 1) {
 		if (rtl_fe_rx_acct_poll_slot(fe, idx, &delta))
 			rtl_fe_acct_credit_chain(&delta.chain, delta.packets,
 						 delta.bytes, false);
+		net = read_pnet(&rx->chain.net);
 		memset(&rx->chain, 0, sizeof(rx->chain));
 	}
 	if (rx->users)
 		rx->users--;
+	mutex_unlock(&fe->acct_lock);
+	if (net)
+		put_net(net);
 	flow->rx_acct_idx = 0;
 	flow->rx_acct_owned = false;
 }
@@ -1118,25 +1169,32 @@ static void rtl_fe_acct_work(struct work_struct *work)
 					 acct_work);
 	struct rtl_fe_acct_delta delta;
 	unsigned int i;
-	bool reschedule;
+	bool reschedule = READ_ONCE(fe->enabled) && READ_ONCE(fe->prepared);
 
-	mutex_lock(&fe->lock);
-	reschedule = fe->enabled && fe->prepared;
 	if (reschedule) {
-		for (i = 0; i < FE_INTERFACES; i++) {
-			if (rtl_fe_tx_acct_poll_slot(fe, i, &delta))
+		for (i = 0; i < FE_INTERFACES && reschedule; i++) {
+			mutex_lock(&fe->acct_lock);
+			reschedule = READ_ONCE(fe->enabled) &&
+				     READ_ONCE(fe->prepared);
+			if (reschedule &&
+			    rtl_fe_tx_acct_poll_slot(fe, i, &delta))
 				rtl_fe_acct_credit_chain(&delta.chain,
 							 delta.packets,
 							 delta.bytes, true);
+			mutex_unlock(&fe->acct_lock);
 		}
-		for (i = 1; i < FE_INTERFACES; i++) {
-			if (rtl_fe_rx_acct_poll_slot(fe, i, &delta))
+		for (i = 1; i < FE_INTERFACES && reschedule; i++) {
+			mutex_lock(&fe->acct_lock);
+			reschedule = READ_ONCE(fe->enabled) &&
+				     READ_ONCE(fe->prepared);
+			if (reschedule &&
+			    rtl_fe_rx_acct_poll_slot(fe, i, &delta))
 				rtl_fe_acct_credit_chain(&delta.chain,
 							 delta.packets,
 							 delta.bytes, false);
+			mutex_unlock(&fe->acct_lock);
 		}
 	}
-	mutex_unlock(&fe->lock);
 
 	if (reschedule)
 		schedule_delayed_work(&fe->acct_work, msecs_to_jiffies(250));
@@ -1149,6 +1207,7 @@ static void rtl_fe_age_sweep_row(struct rtl_fe *fe, unsigned int row,
 	u32 mask = fe->age_row_mask[row];
 	bool dirty = false;
 
+	lockdep_assert_held(&fe->age_lock);
 	if (!mask)
 		return;
 	if (rtl_fe_age_row_read(fe, row, words))
@@ -1193,15 +1252,21 @@ static void rtl_fe_age_work(struct work_struct *work)
 
 		end = min_t(unsigned int, start + FE_AGE_SWEEP_CHUNK_ROWS,
 			    RTL_FE_AGE_ROWS);
-		mutex_lock(&fe->lock);
-		reschedule = fe->enabled && fe->prepared;
-		if (reschedule) {
-			for (row = start; row < end; row++) {
-				if (fe->age_row_mask[row])
-					rtl_fe_age_sweep_row(fe, row, now);
-			}
+		reschedule = READ_ONCE(fe->enabled) && READ_ONCE(fe->prepared);
+		if (!reschedule)
+			break;
+		for (row = start; row < end; row++) {
+			if (!READ_ONCE(fe->age_row_mask[row]))
+				continue;
+			mutex_lock(&fe->age_lock);
+			reschedule = READ_ONCE(fe->enabled) &&
+				     READ_ONCE(fe->prepared);
+			if (reschedule && fe->age_row_mask[row])
+				rtl_fe_age_sweep_row(fe, row, now);
+			mutex_unlock(&fe->age_lock);
+			if (!reschedule)
+				break;
 		}
-		mutex_unlock(&fe->lock);
 		if (!reschedule)
 			break;
 		cond_resched();
@@ -1221,6 +1286,7 @@ static int rtl_fe_interface_bind_slot(struct rtl_fe *fe,
 	const struct rtl_fe_acct_chain *want = acct ?: &zero;
 	struct rtl_fe_interface *intf;
 	u32 words[RTL_FE_COUNTER_WORDS];
+	u32 val;
 	int ret;
 
 	if (index >= FE_INTERFACES)
@@ -1232,35 +1298,60 @@ static int rtl_fe_interface_bind_slot(struct rtl_fe *fe,
 		return -EBUSY;
 
 	if (!intf->users) {
-		ret = rtl_fe_indirect(fe, RTL_FE_INTERFACE_CMD,
-				      RTL_NI_INDIRECT_ACCESS | index);
+		u32 saved;
+
+		ret = rtl_ne_ind_read_desc(fe->ind, RTL_NE_IND_L3FE_INTF,
+					   RTL_FE_INTERFACE_CMD,
+					   RTL_NI_INDIRECT_ACCESS | index,
+					   RTL_NI_INDIRECT_BUSY,
+					   RTL_FE_INTERFACE_DATA, &saved, 1);
 		if (ret)
 			return ret;
-		intf->saved = rtl_fe_read(fe, RTL_FE_INTERFACE_DATA);
+		val = rtl_fe_interface_value(flow);
+		ret = rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L3FE_INTF,
+					    RTL_FE_INTERFACE_CMD,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | index,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_FE_INTERFACE_DATA, &val, 1);
+		if (ret)
+			return ret;
+		ret = rtl_fe_counter_read(fe, index, words);
+		if (ret) {
+			rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L3FE_INTF,
+					      RTL_FE_INTERFACE_CMD,
+					      RTL_NI_INDIRECT_ACCESS |
+					      RTL_NI_INDIRECT_WRITE | index,
+					      RTL_NI_INDIRECT_BUSY,
+					      RTL_FE_INTERFACE_DATA,
+					      &saved, 1);
+			return ret;
+		}
+		mutex_lock(&fe->acct_lock);
+		intf->saved = saved;
 		intf->source_mac = flow->source_mac;
 		intf->pppoe = flow->pppoe;
-		intf->acct = *want;
 		intf->total_bytes = 0;
 		intf->total_packets = 0;
-		ret = rtl_fe_counter_read(fe, index, words);
-		if (ret)
-			return ret;
+		intf->acct = *want;
+		if (read_pnet(&intf->acct.net))
+			get_net(read_pnet(&intf->acct.net));
 		intf->tx_bytes_prev = ((u64)words[1] << 32) | words[0];
 		intf->tx_packets_prev = words[2] + words[3];
 		__set_bit(index, fe->counters);
+		intf->users++;
+		mutex_unlock(&fe->acct_lock);
+	} else {
+		mutex_lock(&fe->acct_lock);
+		intf->users++;
+		mutex_unlock(&fe->acct_lock);
 	}
 
 	flow->counter = index;
 	flow->counted = false;
 	flow->hw_counted = true;
-	intf->users++;
 	flow->interface_owned = true;
-	if (intf->users != 1)
-		return 0;
-
-	rtl_fe_write(fe, RTL_FE_INTERFACE_DATA, rtl_fe_interface_value(flow));
-	return rtl_fe_indirect(fe, RTL_FE_INTERFACE_CMD, RTL_NI_INDIRECT_ACCESS |
-			       RTL_NI_INDIRECT_WRITE | index);
+	return 0;
 }
 
 static int rtl_fe_interface_get(struct rtl_fe *fe, struct rtl_fe_flow *flow,
@@ -1325,22 +1416,34 @@ static int rtl_fe_interface_put(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 {
 	struct rtl_fe_interface *intf = &fe->interfaces[flow->counter];
 	struct rtl_fe_acct_delta delta;
+	struct net *net = NULL;
 	int ret;
 
+	if (intf->users == 1) {
+		ret = rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L3FE_INTF,
+					    RTL_FE_INTERFACE_CMD,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE |
+					    flow->counter,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_FE_INTERFACE_DATA,
+					    &intf->saved, 1);
+		if (ret)
+			return ret;
+	}
+	mutex_lock(&fe->acct_lock);
 	if (intf->users == 1) {
 		if (rtl_fe_tx_acct_poll_slot(fe, flow->counter, &delta))
 			rtl_fe_acct_credit_chain(&delta.chain, delta.packets,
 						 delta.bytes, true);
-		rtl_fe_write(fe, RTL_FE_INTERFACE_DATA, intf->saved);
-		ret = rtl_fe_indirect(fe, RTL_FE_INTERFACE_CMD,
-				      RTL_NI_INDIRECT_ACCESS |
-				      RTL_NI_INDIRECT_WRITE | flow->counter);
-		if (ret)
-			return ret;
+		net = read_pnet(&intf->acct.net);
 		memset(&intf->acct, 0, sizeof(intf->acct));
 		__clear_bit(flow->counter, fe->counters);
 	}
 	intf->users--;
+	mutex_unlock(&fe->acct_lock);
+	if (net)
+		put_net(net);
 	if (flow->counted)
 		intf->counted = false;
 	return 0;
@@ -1917,6 +2020,77 @@ static int rtl_fe_parse_ppp_tunnel(struct flow_rule *rule,
 	return rtl_fe_parse_ppp_opts(rule, data, decap, info, &opts);
 }
 
+static int rtl_fe_parse_vxlan_decap(struct flow_rule *rule,
+				    unsigned int addr_type,
+				    struct rtl_fe_rule *data)
+{
+	struct flow_match_enc_keyid kid;
+	struct flow_match_ports ep;
+	bool is_v6;
+	u32 vni;
+
+	if (addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
+	    addr_type != FLOW_DISSECTOR_KEY_IPV6_ADDRS)
+		return -EOPNOTSUPP;
+
+	is_v6 = addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS;
+	data->tunnel_type = RTL_FE_DUAL_TYPE_VXLAN;
+	data->tunnel_decap = true;
+	data->tunnel_af = is_v6 ? AF_INET6 : AF_INET;
+
+	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_KEYID) ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_PORTS))
+		return -EOPNOTSUPP;
+	flow_rule_match_enc_keyid(rule, &kid);
+	if (kid.mask->keyid != htonl(~0U))
+		return -EOPNOTSUPP;
+	vni = be32_to_cpu(kid.key->keyid);
+	if (vni & 0xff000000U)
+		return -EOPNOTSUPP;
+	data->tunnel_vni = vni;
+	flow_rule_match_enc_ports(rule, &ep);
+	if (ep.mask->src != htons(0) ||
+	    ep.mask->dst != htons(0xffff))
+		return -EOPNOTSUPP;
+	data->tunnel_dport = be16_to_cpu(ep.key->dst);
+	if (!data->tunnel_dport)
+		return -EOPNOTSUPP;
+	return is_v6 ?
+		rtl_fe_tunnel_copy_ipv6(rule, data->tunnel_src,
+					data->tunnel_dst) :
+		rtl_fe_tunnel_copy_ipv4(rule, data->tunnel_src,
+					data->tunnel_dst);
+}
+
+static int rtl_fe_parse_vxlan_encap(const struct ip_tunnel_info *info,
+				    bool is_v6, struct rtl_fe_rule *data)
+{
+	u64 tun_id = be64_to_cpu(info->key.tun_id);
+	u16 dport = be16_to_cpu(info->key.tp_dst);
+
+	data->tunnel_type = RTL_FE_DUAL_TYPE_VXLAN;
+	data->tunnel_decap = false;
+	data->tunnel_af = is_v6 ? AF_INET6 : AF_INET;
+	if (tun_id & ~0xffffffULL)
+		return -EOPNOTSUPP;
+	data->tunnel_vni = (u32)tun_id;
+	data->tunnel_sport = be16_to_cpu(info->key.tp_src);
+	data->tunnel_dport = dport ?: RTL_FE_L3PP_VXLAN_DPORT_DFT;
+	if (is_v6) {
+		if (!memchr_inv(&info->key.u.ipv6.src, 0, 16) ||
+		    !memchr_inv(&info->key.u.ipv6.dst, 0, 16))
+			return -EOPNOTSUPP;
+		memcpy(data->tunnel_src, &info->key.u.ipv6.src, 16);
+		memcpy(data->tunnel_dst, &info->key.u.ipv6.dst, 16);
+	} else {
+		if (!info->key.u.ipv4.src || !info->key.u.ipv4.dst)
+			return -EOPNOTSUPP;
+		memcpy(data->tunnel_src, &info->key.u.ipv4.src, 4);
+		memcpy(data->tunnel_dst, &info->key.u.ipv4.dst, 4);
+	}
+	return 0;
+}
+
 static int rtl_fe_parse_tunnel(struct flow_rule *rule,
 			       struct rtl_fe_rule *data)
 {
@@ -1969,55 +2143,11 @@ static int rtl_fe_parse_tunnel(struct flow_rule *rule,
 	if ((decap && (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_KEYID) ||
 		       flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_PORTS))) ||
 	    (!decap && (info->key.tp_dst || info->key.tun_id))) {
-		bool is_v6 = decap ?
-			(addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) :
-			!!(info->mode & IP_TUNNEL_INFO_IPV6);
-
-		if (decap &&
-		    addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
-		    addr_type != FLOW_DISSECTOR_KEY_IPV6_ADDRS)
-			return -EOPNOTSUPP;
-
-		data->tunnel_type = RTL_FE_DUAL_TYPE_VXLAN;
-		data->tunnel_decap = decap;
-		data->tunnel_af = is_v6 ? AF_INET6 : AF_INET;
-		if (decap) {
-			if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_KEYID)) {
-				struct flow_match_enc_keyid kid;
-
-				flow_rule_match_enc_keyid(rule, &kid);
-				data->tunnel_vni = be32_to_cpu(kid.key->keyid) &
-						   0xffffffU;
-			}
-			if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_PORTS)) {
-				struct flow_match_ports ep;
-
-				flow_rule_match_enc_ports(rule, &ep);
-				data->tunnel_sport = be16_to_cpu(ep.key->src);
-				data->tunnel_dport = be16_to_cpu(ep.key->dst);
-			}
-			ret = is_v6 ?
-				rtl_fe_tunnel_copy_ipv6(rule, data->tunnel_src,
-							data->tunnel_dst) :
-				rtl_fe_tunnel_copy_ipv4(rule, data->tunnel_src,
-							data->tunnel_dst);
-			if (ret)
-				return ret;
-		} else {
-			data->tunnel_vni = be64_to_cpu(info->key.tun_id) &
-					   0xffffffU;
-			data->tunnel_sport = be16_to_cpu(info->key.tp_src);
-			data->tunnel_dport = be16_to_cpu(info->key.tp_dst) ?:
-					     RTL_FE_L3PP_VXLAN_DPORT_DFT;
-			if (is_v6) {
-				memcpy(data->tunnel_src, &info->key.u.ipv6.src, 16);
-				memcpy(data->tunnel_dst, &info->key.u.ipv6.dst, 16);
-			} else {
-				memcpy(data->tunnel_src, &info->key.u.ipv4.src, 4);
-				memcpy(data->tunnel_dst, &info->key.u.ipv4.dst, 4);
-			}
-		}
-		return 0;
+		if (decap)
+			return rtl_fe_parse_vxlan_decap(rule, addr_type, data);
+		return rtl_fe_parse_vxlan_encap(info,
+						!!(info->mode & IP_TUNNEL_INFO_IPV6),
+						data);
 	}
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_KEYID) ||
@@ -2554,7 +2684,7 @@ static void rtl_fe_l2tp_sport_put(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	if (!fe->l2tp_alt_refs || --fe->l2tp_alt_refs)
 		return;
 	fe->l2tp_alt_sport = 0;
-	if (fe->dual_hdr_active)
+	if (fe->prepared)
 		rtl_fe_write_l2tp_sport(fe);
 }
 
@@ -2606,25 +2736,47 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	int ret;
 
 	WRITE_ONCE(flow->deleting, true);
-	if (flow->age_swept) {
-		unsigned int row = flow->hash_index / RTL_FE_AGE_SLOTS;
-		unsigned int bit = flow->hash_index % RTL_FE_AGE_SLOTS;
-
-		WRITE_ONCE(flow->age_swept, false);
-		fe->age_row_mask[row] &= ~BIT(bit);
-		fe->slot_flows[flow->hash_index] = NULL;
-	}
 	if (flow->published) {
-		ret = rtl_fe_age_write(fe, flow->hash_index, 0);
-		if (ret)
-			goto retry;
+		/*
+		 * Zero the DDR hash CRC first so a cache miss can never reload
+		 * this slot, then evict the SRAM cache line, and clear the age
+		 * bit last so live packets cannot resurrect age != 0.
+		 */
+		((__le32 *)fe->memory)[flow->hash_index] = 0;
+		dma_wmb();
 		ret = rtl_fe_cache_command(fe, flow->hash_index, flow->crc16, 1);
 		if (ret)
 			goto retry;
-		WRITE_ONCE(flow->published, false);
 	}
-	((__le32 *)fe->memory)[flow->hash_index] = 0;
-	dma_wmb();
+	if (flow->age_swept || flow->published) {
+		mutex_lock(&fe->age_lock);
+		if (flow->age_swept) {
+			unsigned int row = flow->hash_index / RTL_FE_AGE_SLOTS;
+			unsigned int bit = flow->hash_index % RTL_FE_AGE_SLOTS;
+
+			WRITE_ONCE(flow->age_swept, false);
+			WRITE_ONCE(fe->age_row_mask[row],
+				   fe->age_row_mask[row] & ~BIT(bit));
+			fe->slot_flows[flow->hash_index] = NULL;
+		}
+		ret = flow->published ?
+		      rtl_fe_age_write_locked(fe, flow->hash_index, 0) : 0;
+		mutex_unlock(&fe->age_lock);
+		if (ret)
+			goto retry;
+	}
+	if (flow->published)
+		WRITE_ONCE(flow->published, false);
+
+	/* A failed group release retains the reference for cleanup_work.
+	 * Do not recycle the channel until the hardware hash is gone.
+	 */
+	if (flow->mcast_mcgid != RTL_FE_MCAST_NONE) {
+		ret = rtl_fe_mcast_free(fe, flow->mcast_mcgid);
+		if (ret)
+			goto retry;
+		flow->mcast_mcgid = RTL_FE_MCAST_NONE;
+	}
 
 	if (flow->tunnel_owned || flow->l2tp_alt_sport) {
 		ret = rtl_fe_tunnel_teardown(fe, flow);
@@ -2679,9 +2831,11 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	return 0;
 
 retry:
+	if (flow->mcast_l3)
+		rtl_fe_mcast_l3_revoke(fe, flow);
 	if (list_empty(&flow->retry))
 		list_add_tail(&flow->retry, &fe->retries);
-	mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
+	queue_delayed_work(system_wq, &fe->cleanup_work, HZ);
 	return ret;
 }
 
@@ -2690,13 +2844,15 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 	struct rtl_fe *fe = container_of(to_delayed_work(work), struct rtl_fe,
 					 cleanup_work);
 	struct rtl_fe_flow *flow, *next;
-	int ret, error = 0;
+	int ret, error;
 
 	mutex_lock(&fe->lock);
+	error = rtl_fe_mcast_retry_unbound(fe);
 	list_for_each_entry_safe(flow, next, &fe->retries, retry) {
 		ret = rtl_fe_delete(fe, flow);
 		if (ret)
 			error = ret;
+		cond_resched();
 	}
 	if (error)
 		fe->error = error;
@@ -2959,7 +3115,7 @@ static int rtl_fe_police_bind(struct rtl_fe *fe, struct rtl_fe_rule *data,
 		flow->pol_bound = true;
 		return 0;
 	}
-	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE)
+	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
 		return 0;
 	return rtl_fe_hostpol_bind(fe, data, flow);
 }
@@ -3033,7 +3189,7 @@ static void rtl_fe_audit_bind(struct rtl_fe *fe, const struct rtl_fe_rule *data,
 	unsigned int i;
 
 	if (!fe->te || !rtl_te_audit_is_enabled(fe->te) ||
-	    data->kind == RTL_FE_RULE_BRIDGE)
+	    data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
 		return;
 
 	memset(&t, 0, sizeof(t));
@@ -3192,12 +3348,6 @@ static int rtl_fe_install_tunnel(struct rtl_fe *fe,
 	size_t addr_len;
 	int ret;
 
-	if (!fe->dual_hdr_active) {
-		rtl_fe_save_dual_hdr(fe);
-		rtl_fe_program_dual_hdr(fe);
-		fe->dual_hdr_active = true;
-	}
-
 	if (data->tunnel_decap) {
 		ret = rtl_fe_interface_get(fe, flow, &data->out_acct);
 		if (ret)
@@ -3224,8 +3374,11 @@ static int rtl_fe_install_tunnel(struct rtl_fe *fe,
 	key.gre_ack = data->tunnel_gre_ack;
 	ether_addr_copy(key.outer_smac, data->source);
 	ether_addr_copy(key.outer_dmac, data->destination);
-	if (data->tunnel_type == RTL_FE_DUAL_TYPE_VXLAN && data->tunnel_dport)
-		rtl_fe_tunnel_vxlan_dport_ensure(fe, data->tunnel_dport);
+	if (data->tunnel_type == RTL_FE_DUAL_TYPE_VXLAN && data->tunnel_dport) {
+		ret = rtl_fe_tunnel_vxlan_dport_ensure(fe, data->tunnel_dport);
+		if (ret)
+			return ret;
+	}
 	key.cls_profile = data->input->source == FE_SOURCE_PON ? 0 : 1;
 	key.param_hash = data->tunnel_decap ? 0 : rtl_fe_interface_value(flow);
 	if (data->tunnel_type == RTL_FE_DUAL_TYPE_IP4INIP6 ||
@@ -3280,6 +3433,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	u16 crc16;
 	int ret;
 
+	if (out)
+		*out = NULL;
 	if (port->retired)
 		return -ENODEV;
 	if (!rtl_fe_port_ready(data->input) || !rtl_fe_port_ready(data->output))
@@ -3299,6 +3454,12 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	rtl_fe_rule_key(data, words);
 	rtl_fe_key_crc(words, &crc32, &crc16);
 	start = rtl_fe_hash_bucket(crc16);
+	for (index = start; index < start + RTL_FE_HASH_BUCKET; index++) {
+		if (!test_bit(index, fe->hashes))
+			continue;
+		if (((__le32 *)fe->memory)[index] == cpu_to_le32(crc32))
+			return -EEXIST;
+	}
 	for (index = start; index < start + RTL_FE_HASH_BUCKET; index++)
 		if (!test_bit(index, fe->hashes))
 			break;
@@ -3320,6 +3481,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->kind = data->kind;
 	flow->input = data->input;
 	flow->output = data->output;
+	flow->binding = data->binding;
 	flow->lastused = jiffies;
 	flow->ethernet_bytes = data->ethernet_bytes;
 	flow->cos = data->action.cos;
@@ -3340,7 +3502,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->hashed = true;
 	list_add_tail(&flow->list, &fe->flows);
 
-	if (data->kind != RTL_FE_RULE_BRIDGE) {
+	if (data->kind != RTL_FE_RULE_BRIDGE && !data->action.bridge) {
 		ret = rtl_fe_smac_get(fe, data->source, &flow->source_mac);
 		if (ret)
 			goto rollback;
@@ -3432,7 +3594,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 			data->action.dip_remap_vld = 1;
 			data->action.dip_remap = rtl_fe_tunnel_mapt_fmr_idx(fe);
 		} else if (data->tunnel_type == RTL_FE_DUAL_TYPE_VXLAN &&
-			   data->tunnel_sport) {
+			   data->tunnel_sport &&
+			   !data->input->wifi_id && !data->output->wifi_id) {
 			data->action.vxlan_sport_en = true;
 			data->action.vxlan_sport = data->tunnel_sport;
 		}
@@ -3446,11 +3609,14 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->mirror_flow = data->action.mirror;
 	flow->deep_queue = !data->action.mcast &&
 			   (data->action.deep_queue || data->action.gem_set);
+	/* Replication selects the radio per MCE member, not per flow. */
 	if (!data->action.vxlan_sport_en &&
-	    (data->input->wifi_id || data->output->wifi_id)) {
+	    (data->input->wifi_id || (data->output->wifi_id && !data->action.mcast))) {
 		data->action.mdata_byte_vld = 1;
 		data->action.mdata_byte = data->output->wifi_id;
 	}
+	if (data->action.mdata_byte_vld)
+		data->action.vxlan_sport_en = false;
 	peer = data->action.mcast ? NULL :
 	       rtl_fe_wifi_peer(fe, data->output, data->destination);
 	if (peer)
@@ -3495,26 +3661,39 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		rtl_fe_action_set_mode(action, RTL_FE_POL3_ID, flow->pol3_slot,
 				       fe->napt6_active);
 	}
-	((__le32 *)fe->memory)[index] = cpu_to_le32(crc32);
+	/*
+	 * Publish the 48-byte action before exposing the hash CRC32 in DDR,
+	 * and flush any stale SRAM cache entry before arming age so hardware
+	 * cannot execute a torn action on immediate same-tuple reinstall.
+	 */
 	memcpy(fe->memory + RTL_FE_ACTION_OFFSET + index * RTL_FE_ACTION_BYTES,
 	       action, sizeof(action));
 	dma_wmb();
+	((__le32 *)fe->memory)[index] = cpu_to_le32(crc32);
+	dma_wmb();
 	WRITE_ONCE(flow->published, true);
-	ret = rtl_fe_age_write(fe, index, 1);
+	ret = rtl_fe_cache_command(fe, index, flow->crc16, 1);
 	if (ret)
 		goto rollback;
-
-	if (cookie && !flow->counted && fe->slot_flows && fe->age_row_mask) {
+	mutex_lock(&fe->age_lock);
+	ret = rtl_fe_age_write_locked(fe, index, 1);
+	if (!ret && (cookie || data->kind == RTL_FE_RULE_BRIDGE ||
+		     data->action.bridge) &&
+	    !flow->counted && fe->slot_flows && fe->age_row_mask) {
 		unsigned int row = index / RTL_FE_AGE_SLOTS;
 		unsigned int bit = index % RTL_FE_AGE_SLOTS;
 
 		fe->slot_flows[index] = flow;
-		fe->age_row_mask[row] |= BIT(bit);
+		WRITE_ONCE(fe->age_row_mask[row],
+			   fe->age_row_mask[row] | BIT(bit));
 		/* Pairs with smp_load_acquire() in rtl_fe_block_cb() so the
 		 * lockless stats reader sees initialized lastused and flags.
 		 */
 		smp_store_release(&flow->age_swept, true);
 	}
+	mutex_unlock(&fe->age_lock);
+	if (ret)
+		goto rollback;
 
 	flow->installed = true;
 	fe->installs++;
@@ -3523,8 +3702,16 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	return 0;
 
 rollback:
-	if (rtl_fe_delete(fe, flow))
+	if (rtl_fe_delete(fe, flow)) {
 		fe->error = ret;
+		/* A published L3 multicast hash still needs its replication
+		 * group. The caller attaches it to this pending deletion
+		 * before dropping fe->lock.
+		 */
+		if (out && data->action.mcast && data->kind != RTL_FE_RULE_BRIDGE &&
+		    flow->published)
+			*out = flow;
+	}
 	return ret;
 }
 
@@ -3539,6 +3726,13 @@ static int rtl_fe_stats(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 	if (!flow->published)
 		return -ENOENT;
 
+	if (READ_ONCE(flow->age_swept) && !flow->counted) {
+		flow_stats_update(&cls->stats, 0, 0, 0,
+				  READ_ONCE(flow->lastused),
+				  FLOW_ACTION_HW_STATS_DELAYED);
+		return 0;
+	}
+
 	ret = rtl_fe_age_read(fe, flow->hash_index, &age);
 	if (ret)
 		return ret;
@@ -3546,11 +3740,12 @@ static int rtl_fe_stats(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 		ret = rtl_fe_age_write(fe, flow->hash_index, 1);
 		if (ret)
 			return ret;
-		flow->lastused = jiffies;
+		WRITE_ONCE(flow->lastused, jiffies);
 	}
 
 	if (!flow->counted) {
-		flow_stats_update(&cls->stats, 0, 0, 0, flow->lastused,
+		flow_stats_update(&cls->stats, 0, 0, 0,
+				  READ_ONCE(flow->lastused),
 				  FLOW_ACTION_HW_STATS_DELAYED);
 		return 0;
 	}
@@ -3561,22 +3756,27 @@ static int rtl_fe_stats(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 	bytes = (u64)words[1] << 32 | words[0];
 	packets = words[2] + words[3];
 	if (bytes != flow->bytes || packets != flow->packets)
-		flow->lastused = jiffies;
+		WRITE_ONCE(flow->lastused, jiffies);
 	byte_delta = bytes - flow->bytes;
 	packet_delta = packets - flow->packets;
 	flow_stats_update(&cls->stats,
 			  byte_delta - (u64)packet_delta * flow->ethernet_bytes,
-			  packet_delta, 0, flow->lastused,
+			  packet_delta, 0, READ_ONCE(flow->lastused),
 			  FLOW_ACTION_HW_STATS_DELAYED);
 	flow->bytes = bytes;
 	flow->packets = packets;
 	return 0;
 }
 
+struct rtl_fe_binding {
+	struct rtl_fe_port *port;
+};
+
 static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 {
 	struct flow_cls_offload *cls = type_data;
-	struct rtl_fe_port *port = priv;
+	struct rtl_fe_binding *binding = priv;
+	struct rtl_fe_port *port = binding->port;
 	struct rtl_fe *fe = port->fe;
 	struct rtl_fe_rule data;
 	struct net_device *out_dev = NULL;
@@ -3594,6 +3794,8 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
 		struct flow_match_meta meta;
 
+		if (READ_ONCE(port->retired))
+			return -ENODEV;
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
 			return -EOPNOTSUPP;
 		flow_rule_match_meta(rule, &meta);
@@ -3649,8 +3851,10 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 			ret = -EAGAIN;
 		} else {
 			ret = rtl_fe_parse_finish(port, &data, out_dev);
-			if (!ret)
+			if (!ret) {
+				data.binding = binding;
 				ret = rtl_fe_install(port, &data, cls->cookie, NULL);
+			}
 		}
 		break;
 	case FLOW_CLS_DESTROY:
@@ -3682,41 +3886,99 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 static int rtl_fe_flush_locked(struct rtl_fe *fe, struct rtl_fe_port *port)
 {
 	struct rtl_fe_flow *flow, *next;
-	int ret;
+	int err, ret = 0;
 
 	list_for_each_entry_safe(flow, next, &fe->flows, list) {
 		if (flow->input != port && flow->output != port)
 			continue;
-		ret = rtl_fe_delete(fe, flow);
-		if (ret)
-			return ret;
+		err = rtl_fe_delete(fe, flow);
+		if (err && !ret)
+			ret = err;
+		cond_resched();
 	}
-	return 0;
+	return ret;
+}
+
+static int rtl_fe_flush_binding_locked(struct rtl_fe *fe,
+				       struct rtl_fe_port *port,
+				       struct rtl_fe_binding *binding)
+{
+	struct rtl_fe_flow *flow, *next;
+	int err, ret = 0;
+
+	list_for_each_entry_safe(flow, next, &fe->flows, list) {
+		bool owned = flow->binding == binding;
+
+		if (owned)
+			flow->binding = NULL;
+		if (!owned && (port->bindings ||
+			       (flow->input != port && flow->output != port)))
+			continue;
+		err = rtl_fe_delete(fe, flow);
+		if (err && !ret)
+			ret = err;
+		cond_resched();
+	}
+	return ret;
 }
 
 static void rtl_fe_block_release(void *priv)
 {
-	struct rtl_fe_port *port = priv;
+	struct rtl_fe_binding *binding = priv;
+	struct rtl_fe_port *port = binding->port;
 	struct rtl_fe *fe = port->fe;
 	int ret;
 
 	mutex_lock(&fe->lock);
 	port->bindings--;
 	WRITE_ONCE(fe->bindings, fe->bindings - 1);
-	if (!port->bindings) {
-		ret = rtl_fe_flush_locked(fe, port);
-		if (ret)
-			fe->error = ret;
-	}
+	ret = rtl_fe_flush_binding_locked(fe, port, binding);
+	if (ret)
+		fe->error = ret;
 	rtl_fe_collect_ports(fe);
 	mutex_unlock(&fe->lock);
+	kfree(binding);
+}
+
+static struct flow_block_cb *
+rtl_fe_lookup_unbind_cb(struct rtl_fe *fe, struct flow_block *block,
+			struct net_device *netdev,
+			struct rtl_fe_port **port_out)
+{
+	struct rtl_fe_port *port, *candidate;
+	struct flow_block_cb *cb = NULL;
+
+	port = rtl_fe_port_find(fe, netdev);
+	if (!port) {
+		list_for_each_entry(candidate, &fe->ports, list) {
+			if (candidate->retired && candidate->netdev == netdev) {
+				port = candidate;
+				break;
+			}
+		}
+	}
+	if (!port) {
+		*port_out = NULL;
+		return NULL;
+	}
+	list_for_each_entry(candidate, &fe->ports, list) {
+		if (candidate->netdev != netdev)
+			continue;
+		cb = flow_block_cb_lookup(block, rtl_fe_block_cb, candidate);
+		if (cb) {
+			port = candidate;
+			break;
+		}
+	}
+	*port_out = port;
+	return cb;
 }
 
 int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 		    enum tc_setup_type type, void *data)
 {
 	struct flow_block_offload *block = data;
-	struct rtl_fe_port *port, *candidate;
+	struct rtl_fe_port *port;
 	struct flow_block_cb *cb;
 	int ret = 0;
 
@@ -3726,22 +3988,19 @@ int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&fe->lock);
-	port = rtl_fe_port_find(fe, netdev);
-	if (!port && block->command == FLOW_BLOCK_UNBIND) {
-		list_for_each_entry(candidate, &fe->ports, list) {
-			if (candidate->retired && candidate->netdev == netdev) {
-				port = candidate;
-				break;
-			}
-		}
-	}
+	cb = NULL;
+	if (block->command == FLOW_BLOCK_UNBIND)
+		cb = rtl_fe_lookup_unbind_cb(fe, block->block, netdev, &port);
+	else
+		port = rtl_fe_port_find(fe, netdev);
 	if (!port) {
 		ret = block->command == FLOW_BLOCK_BIND ? -EOPNOTSUPP : -ENOENT;
 		goto unlock;
 	}
 
 	block->driver_block_list = &fe->blocks;
-	cb = flow_block_cb_lookup(block->block, rtl_fe_block_cb, port);
+	if (block->command != FLOW_BLOCK_UNBIND)
+		cb = flow_block_cb_lookup(block->block, rtl_fe_block_cb, port);
 	switch (block->command) {
 	case FLOW_BLOCK_BIND:
 		if (cb) {
@@ -3752,11 +4011,22 @@ int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 			ret = -EOPNOTSUPP;
 			break;
 		}
-		cb = flow_block_cb_alloc(rtl_fe_block_cb, port, port,
-					 rtl_fe_block_release);
-		if (IS_ERR(cb)) {
-			ret = PTR_ERR(cb);
-			break;
+		{
+			struct rtl_fe_binding *binding;
+
+			binding = kzalloc(sizeof(*binding), GFP_KERNEL);
+			if (!binding) {
+				ret = -ENOMEM;
+				break;
+			}
+			binding->port = port;
+			cb = flow_block_cb_alloc(rtl_fe_block_cb, port, binding,
+						 rtl_fe_block_release);
+			if (IS_ERR(cb)) {
+				kfree(binding);
+				ret = PTR_ERR(cb);
+				break;
+			}
 		}
 		flow_block_cb_incref(cb);
 		flow_block_cb_add(cb, block);
@@ -3767,12 +4037,14 @@ int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 	case FLOW_BLOCK_UNBIND:
 		if (!cb) {
 			ret = -ENOENT;
+			rtl_fe_collect_ports(fe);
 			break;
 		}
 		if (!flow_block_cb_decref(cb)) {
 			flow_block_cb_remove(cb, block);
 			list_del(&cb->driver_list);
 		}
+		rtl_fe_collect_ports(fe);
 		break;
 	default:
 		ret = -EOPNOTSUPP;
@@ -3814,31 +4086,29 @@ int rtl_fe_add_wifi_port(struct rtl_fe *fe, struct net_device *netdev,
 			 unsigned int id)
 {
 	struct rtl_fe_port *port;
-	int ret;
 
 	if (!fe)
 		return 0;
 
 	mutex_lock(&fe->lock);
 	port = rtl_fe_port_find(fe, netdev);
-	if (port) {
-		port->wifi_id = id;
-		port->llid = id;
-		netdev->hw_features |= NETIF_F_HW_TC;
-		netdev->wanted_features |= NETIF_F_HW_TC;
-		netdev->features |= NETIF_F_HW_TC;
+	if (!port) {
+		port = kzalloc(sizeof(*port), GFP_KERNEL);
+		if (!port) {
+			mutex_unlock(&fe->lock);
+			return -ENOMEM;
+		}
+		port->fe = fe;
+		port->netdev = netdev;
+		port->source = FE_SOURCE_WIFI;
+		port->destination = 16;
+		list_add_tail(&port->list, &fe->ports);
 	}
-	mutex_unlock(&fe->lock);
-	if (port)
-		return 0;
-
-	ret = rtl_fe_add_port(fe, netdev, FE_SOURCE_WIFI, 16, id);
-	if (ret)
-		return ret;
-	mutex_lock(&fe->lock);
-	port = rtl_fe_port_find(fe, netdev);
-	if (port)
-		port->wifi_id = id;
+	port->wifi_id = id;
+	port->llid = id;
+	netdev->hw_features |= NETIF_F_HW_TC;
+	netdev->wanted_features |= NETIF_F_HW_TC;
+	netdev->features |= NETIF_F_HW_TC;
 	mutex_unlock(&fe->lock);
 	return 0;
 }
@@ -3876,8 +4146,8 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 	if (destination)
 		peer->destination = destination;
 	list_for_each_entry(flow, &fe->flows, list) {
-		if (!flow->installed || flow->deleting || flow->output != port ||
-		    (!rtl_fe_wifi_client(port) &&
+		if (!flow->installed || flow->deleting || flow->mcast || flow->output != port ||
+		    (!rtl_fe_wifi_port_routed(port) &&
 		     !ether_addr_equal(flow->destination, address)))
 			continue;
 		ret = rtl_fe_age_write(fe, flow->hash_index, 0);
@@ -3922,7 +4192,7 @@ void rtl_fe_remove_port(struct rtl_fe *fe, struct net_device *netdev)
 	if (port) {
 		rtl_fe_wifi_forget_port(fe, port);
 		if (!port->retired) {
-			port->retired = true;
+			WRITE_ONCE(port->retired, true);
 			fe->retired_ports++;
 		}
 		list_for_each_entry_safe(flow, next, &fe->flows, list) {
@@ -3931,6 +4201,7 @@ void rtl_fe_remove_port(struct rtl_fe *fe, struct net_device *netdev)
 			ret = rtl_fe_delete(fe, flow);
 			if (ret)
 				fe->error = ret;
+			cond_resched();
 		}
 		rtl_fe_collect_ports(fe);
 	}
@@ -3991,6 +4262,8 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 	int err, ret = 0;
 
 	WRITE_ONCE(fe->enabled, false);
+	cancel_delayed_work_sync(&fe->age_work);
+	cancel_delayed_work_sync(&fe->acct_work);
 	if (fe->prepared) {
 		for (i = 0; i < FE_LAN_PORTS; i++)
 			rtl_fe_write(fe, RTL_NI_PORT_RX_CTRL(i), fe->lan_saved[i]);
@@ -4000,6 +4273,7 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 			err = rtl_fe_delete(fe, flow);
 			if (err && !ret)
 				ret = err;
+			cond_resched();
 		}
 		rtl_fe_cls_port_pol3_clear_locked(fe);
 		err = rtl_fe_restore(fe);
@@ -4114,6 +4388,15 @@ static int rtl_fe_hostpol_rebind_flow(struct rtl_fe *fe,
 	if (flow->pol_bound == want_bound && flow->pol_host == want_host &&
 	    flow->pol_slot == want_slot)
 		return 0;
+	if (flow->deleting)
+		return 0;
+
+	ret = rtl_fe_age_write(fe, flow->hash_index, 0);
+	if (ret)
+		return ret;
+	ret = rtl_fe_cache_command(fe, flow->hash_index, flow->crc16, 1);
+	if (ret)
+		return ret;
 
 	slot = (__le32 *)(fe->memory + RTL_FE_ACTION_OFFSET +
 			  flow->hash_index * RTL_FE_ACTION_BYTES);
@@ -4140,9 +4423,6 @@ static int rtl_fe_hostpol_rebind_flow(struct rtl_fe *fe,
 	flow->pol_host = want_host;
 	flow->pol_slot = want_slot;
 
-	ret = rtl_fe_cache_command(fe, flow->hash_index, flow->crc16, 1);
-	if (ret)
-		return ret;
 	return rtl_fe_age_write(fe, flow->hash_index, 1);
 }
 
@@ -4381,6 +4661,7 @@ static int rtl_fe_resources_show(struct seq_file *s, void *unused)
 		   RTL_FE_HASH_ENTRIES);
 	seq_printf(s, "counted=%u/%u\n", bitmap_weight(fe->counters, FE_INTERFACES),
 		   FE_COUNTERS);
+	mutex_lock(&fe->acct_lock);
 	rcu_read_lock();
 	for (i = 0; i < FE_INTERFACES; i++) {
 		struct rtl_fe_interface *e = &fe->interfaces[i];
@@ -4391,8 +4672,12 @@ static int rtl_fe_resources_show(struct seq_file *s, void *unused)
 		seq_printf(s, "tx_acct[%u]: users=%u pkts=%llu bytes=%llu devs=",
 			   i, e->users, e->total_packets, e->total_bytes);
 		for (j = 0; j < e->acct.count; j++) {
-			struct net_device *d = dev_get_by_index_rcu(&init_net,
-							e->acct.devs[j].ifindex);
+			struct net *net = read_pnet(&e->acct.net);
+			struct net_device *d = net ?
+				dev_get_by_index_rcu(net,
+						     e->acct.devs[j].ifindex) :
+				NULL;
+
 			seq_printf(s, "%s%s", j ? "," : "", d ? d->name : "?");
 		}
 		seq_putc(s, '\n');
@@ -4406,13 +4691,18 @@ static int rtl_fe_resources_show(struct seq_file *s, void *unused)
 		seq_printf(s, "rx_acct[%u]: users=%u pkts=%llu bytes=%llu devs=",
 			   i, r->users, r->total_packets, r->total_bytes);
 		for (j = 0; j < r->chain.count; j++) {
-			struct net_device *d = dev_get_by_index_rcu(&init_net,
-							r->chain.devs[j].ifindex);
+			struct net *net = read_pnet(&r->chain.net);
+			struct net_device *d = net ?
+				dev_get_by_index_rcu(net,
+						     r->chain.devs[j].ifindex) :
+				NULL;
+
 			seq_printf(s, "%s%s", j ? "," : "", d ? d->name : "?");
 		}
 		seq_putc(s, '\n');
 	}
 	rcu_read_unlock();
+	mutex_unlock(&fe->acct_lock);
 	mutex_unlock(&fe->lock);
 	return 0;
 }
@@ -4423,9 +4713,17 @@ static int rtl_fe_mirror_one_flow_locked(struct rtl_fe *fe,
 {
 	u32 words[RTL_FE_ACTION_MAX_WORDS];
 	__le32 *slot;
+	int ret;
 
-	if (!flow->published || flow->kind == RTL_FE_RULE_BRIDGE)
+	if (!flow->published || flow->deleting ||
+	    flow->kind == RTL_FE_RULE_BRIDGE)
 		return -EINVAL;
+	ret = rtl_fe_age_write(fe, flow->hash_index, 0);
+	if (ret)
+		return ret;
+	ret = rtl_fe_cache_command(fe, flow->hash_index, flow->crc16, 1);
+	if (ret)
+		return ret;
 	slot = (__le32 *)(fe->memory + RTL_FE_ACTION_OFFSET +
 			  flow->hash_index * RTL_FE_ACTION_BYTES);
 	memcpy(words, slot, sizeof(words));
@@ -4436,7 +4734,6 @@ static int rtl_fe_mirror_one_flow_locked(struct rtl_fe *fe,
 	memcpy(slot, words, sizeof(words));
 	dma_wmb();
 	flow->mirror_flow = enable;
-	/* Same re-arm the install path uses so the entry is reloaded. */
 	return rtl_fe_age_write(fe, flow->hash_index, 1);
 }
 
@@ -4449,7 +4746,8 @@ static int rtl_fe_mirror_flows(struct rtl_fe *fe, bool enable)
 	list_for_each_entry(flow, &fe->flows, list) {
 		bool eff = enable && (!fe->mirror_selective || flow->mirror_flow);
 
-		if (!flow->published || flow->kind == RTL_FE_RULE_BRIDGE)
+		if (!flow->published || flow->deleting ||
+		    flow->kind == RTL_FE_RULE_BRIDGE)
 			continue;
 		ret = rtl_fe_mirror_one_flow_locked(fe, flow, eff);
 		if (ret)
@@ -4458,27 +4756,34 @@ static int rtl_fe_mirror_flows(struct rtl_fe *fe, bool enable)
 	return 0;
 }
 
-static int rtl_fe_mirror_update(struct rtl_fe *fe, bool enable,
-				unsigned int arg0, unsigned int arg1,
-				unsigned int arg2, unsigned int len)
+static int rtl_fe_mirror_update(struct rtl_fe *fe, int enable,
+				int arg0, int arg1, int arg2, int len)
 {
+	bool en;
+	unsigned int a0, a1, a2, l;
 	int ret;
 
-	if (arg0 > RTL_FE_MIRROR_ARG0_MAX || arg1 > RTL_FE_MIRROR_ARG1_MAX ||
-	    arg2 > RTL_FE_MIRROR_ARG2_MAX || len > RTL_FE_MIRROR_LEN_MAX)
+	if ((arg0 >= 0 && arg0 > RTL_FE_MIRROR_ARG0_MAX) ||
+	    (arg1 >= 0 && arg1 > RTL_FE_MIRROR_ARG1_MAX) ||
+	    (arg2 >= 0 && arg2 > RTL_FE_MIRROR_ARG2_MAX) ||
+	    (len >= 0 && len > RTL_FE_MIRROR_LEN_MAX))
 		return -EINVAL;
-	if (enable && !len)
-		len = RTL_FE_MIRROR_LEN_MAX;
 
 	mutex_lock(&fe->lock);
-	fe->mirror_enabled = enable;
-	fe->mirror_arg0 = arg0;
-	fe->mirror_arg1 = arg1;
-	fe->mirror_arg2 = arg2;
-	fe->mirror_len = len;
-	rtl_fe_mirror_apply(fe, enable, fe->mirror_arg0, fe->mirror_arg1,
-			    fe->mirror_arg2, fe->mirror_len);
-	ret = rtl_fe_mirror_flows(fe, enable);
+	en = enable >= 0 ? !!enable : fe->mirror_enabled;
+	a0 = arg0 >= 0 ? arg0 : fe->mirror_arg0;
+	a1 = arg1 >= 0 ? arg1 : fe->mirror_arg1;
+	a2 = arg2 >= 0 ? arg2 : fe->mirror_arg2;
+	l = len >= 0 ? len : fe->mirror_len;
+	if (en && !l)
+		l = RTL_FE_MIRROR_LEN_MAX;
+	WRITE_ONCE(fe->mirror_enabled, en);
+	fe->mirror_arg0 = a0;
+	fe->mirror_arg1 = a1;
+	fe->mirror_arg2 = a2;
+	fe->mirror_len = l;
+	rtl_fe_mirror_apply(fe, en, a0, a1, a2, l);
+	ret = rtl_fe_mirror_flows(fe, en);
 	mutex_unlock(&fe->lock);
 	return ret;
 }
@@ -4503,7 +4808,9 @@ static int rtl_fe_mirror_show(struct seq_file *s, void *unused)
 		   rtl_fe_read(fe, RTL_FE_MIRROR_CTRL),
 		   rtl_fe_read(fe, RTL_FE_MIRROR_LEN),
 		   flow_cnt);
+	mutex_unlock(&fe->lock);
 
+	mutex_lock(&fe->mirror_lock);
 	mire_ctrl = rtl_fe_read(fe, RTL_L2FE_MIRE_CTRL);
 	seq_printf(s, "mire_ctrl=0x%08x drop_src=%u keep_old=%u lspid_remap=%u\n",
 		   mire_ctrl, !!(mire_ctrl & RTL_L2FE_MIRE_CTRL_DROP_SRC),
@@ -4526,7 +4833,7 @@ static int rtl_fe_mirror_show(struct seq_file *s, void *unused)
 			   FIELD_GET(RTL_L2FE_MIRE_ACT0_LDPID, act0),
 			   !!(act1 & RTL_L2FE_MIRE_ACT1_RX_MIRROR));
 	}
-	mutex_unlock(&fe->lock);
+	mutex_unlock(&fe->mirror_lock);
 	return 0;
 }
 
@@ -4580,34 +4887,32 @@ static ssize_t rtl_fe_mirror_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	if (sysfs_streq(cmd, "disable")) {
-		ret = rtl_fe_mirror_update(fe, false, 0, 0, 0, 0);
+		ret = rtl_fe_mirror_update(fe, 0, 0, 0, 0, 0);
 	} else if (sysfs_streq(cmd, "raw")) {
 		a0 = rtl_fe_token(&cursor);
 		a1 = rtl_fe_token(&cursor);
 		a2 = rtl_fe_token(&cursor);
 		if (!a0 || !a1 || !a2 || kstrtouint(a0, 0, &arg0) ||
-		    kstrtouint(a1, 0, &arg1) || kstrtouint(a2, 0, &arg2))
+		    kstrtouint(a1, 0, &arg1) || kstrtouint(a2, 0, &arg2) ||
+		    arg0 > RTL_FE_MIRROR_ARG0_MAX ||
+		    arg1 > RTL_FE_MIRROR_ARG1_MAX ||
+		    arg2 > RTL_FE_MIRROR_ARG2_MAX)
 			return -EINVAL;
-		ret = rtl_fe_mirror_update(fe, true, arg0, arg1, arg2,
-					   READ_ONCE(fe->mirror_len));
+		ret = rtl_fe_mirror_update(fe, 1, arg0, arg1, arg2, -1);
 	} else if (sysfs_streq(cmd, "port") || sysfs_streq(cmd, "enable")) {
 		a0 = rtl_fe_token(&cursor);
-		if (!a0 || kstrtouint(a0, 0, &arg0))
+		if (!a0 || kstrtouint(a0, 0, &arg0) ||
+		    arg0 > RTL_FE_MIRROR_ARG0_MAX)
 			return -EINVAL;
 		if (arg0 >= 16 && arg0 <= 23)
 			return -EINVAL;
-		ret = rtl_fe_mirror_update(fe, true, arg0,
-					   READ_ONCE(fe->mirror_arg1),
-					   READ_ONCE(fe->mirror_arg2),
-					   READ_ONCE(fe->mirror_len));
+		ret = rtl_fe_mirror_update(fe, 1, arg0, -1, -1, -1);
 	} else if (sysfs_streq(cmd, "len")) {
 		a0 = rtl_fe_token(&cursor);
-		if (!a0 || kstrtouint(a0, 0, &len))
+		if (!a0 || kstrtouint(a0, 0, &len) ||
+		    len > RTL_FE_MIRROR_LEN_MAX)
 			return -EINVAL;
-		ret = rtl_fe_mirror_update(fe, READ_ONCE(fe->mirror_enabled),
-					   READ_ONCE(fe->mirror_arg0),
-					   READ_ONCE(fe->mirror_arg1),
-					   READ_ONCE(fe->mirror_arg2), len);
+		ret = rtl_fe_mirror_update(fe, -1, -1, -1, -1, len);
 	} else if (sysfs_streq(cmd, "mode")) {
 		bool sel;
 
@@ -4621,7 +4926,7 @@ static ssize_t rtl_fe_mirror_write(struct file *file, const char __user *ubuf,
 		else
 			return -EINVAL;
 		mutex_lock(&fe->lock);
-		fe->mirror_selective = sel;
+		WRITE_ONCE(fe->mirror_selective, sel);
 		ret = rtl_fe_mirror_flows(fe, fe->mirror_enabled);
 		mutex_unlock(&fe->lock);
 	} else if (sysfs_streq(cmd, "flow")) {
@@ -4672,7 +4977,7 @@ static ssize_t rtl_fe_mirror_write(struct file *file, const char __user *ubuf,
 		} else {
 			return -EINVAL;
 		}
-		mutex_lock(&fe->lock);
+		mutex_lock(&fe->mirror_lock);
 		if (!mode) {
 			rtl_fe_write(fe, RTL_L2FE_MIRE_RULE(sess), 0);
 			rtl_fe_write(fe, RTL_L2FE_MIRE_ACT0(sess), 0);
@@ -4690,7 +4995,7 @@ static ssize_t rtl_fe_mirror_write(struct file *file, const char __user *ubuf,
 				     rx_mir ? RTL_L2FE_MIRE_ACT1_RX_MIRROR : 0);
 			rtl_fe_write(fe, RTL_L2FE_MIRE_RULE(sess), rule);
 		}
-		mutex_unlock(&fe->lock);
+		mutex_unlock(&fe->mirror_lock);
 		ret = 0;
 	} else if (sysfs_streq(cmd, "mire-ctrl")) {
 		a0 = rtl_fe_token(&cursor);
@@ -4700,12 +5005,12 @@ static ssize_t rtl_fe_mirror_write(struct file *file, const char __user *ubuf,
 		    kstrtouint(a1, 0, &arg1) || kstrtouint(a2, 0, &arg2) ||
 		    arg0 > 1 || arg1 > 1 || arg2 > 1)
 			return -EINVAL;
-		mutex_lock(&fe->lock);
+		mutex_lock(&fe->mirror_lock);
 		rtl_fe_write(fe, RTL_L2FE_MIRE_CTRL,
 			     (arg0 ? RTL_L2FE_MIRE_CTRL_DROP_SRC : 0) |
 			     (arg1 ? RTL_L2FE_MIRE_CTRL_KEEP_OLD : 0) |
 			     (arg2 ? RTL_L2FE_MIRE_CTRL_LSPID_REMAP : 0));
-		mutex_unlock(&fe->lock);
+		mutex_unlock(&fe->mirror_lock);
 		ret = 0;
 	} else {
 		return -EINVAL;
@@ -4859,8 +5164,8 @@ static void rtl_fe_axi_reorder(struct rtl_fe *fe)
 }
 
 struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
-			     void __iomem *axi, bool lan_deepq,
-			     struct rtl_te_flow *te)
+			     struct rtl_ne_ind *ind, void __iomem *axi,
+			     bool lan_deepq, struct rtl_te_flow *te)
 {
 	struct rtl_fe *fe;
 	u32 *defaults;
@@ -4872,10 +5177,14 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 		return ERR_PTR(-ENOMEM);
 	fe->dev = dev;
 	fe->regs = regs;
+	fe->ind = ind;
 	fe->axi = axi;
 	fe->lan_deepq = lan_deepq;
 	fe->te = te;
 	mutex_init(&fe->lock);
+	mutex_init(&fe->age_lock);
+	mutex_init(&fe->acct_lock);
+	mutex_init(&fe->mirror_lock);
 	spin_lock_init(&fe->neigh_lock);
 	INIT_DELAYED_WORK(&fe->cleanup_work, rtl_fe_cleanup_work);
 	INIT_DELAYED_WORK(&fe->acct_work, rtl_fe_acct_work);
@@ -4975,9 +5284,10 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 unregister_netdev:
 	unregister_netdevice_notifier(&fe->netdev_nb);
 stop_mcast_l3:
-	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	rtl_fe_bridge_stop(fe->bridge);
+	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 exit_subsystems:
+	cancel_delayed_work_sync(&fe->cleanup_work);
 	rtl_fe_cls_exit(fe);
 	rtl_fe_napt6_exit(fe);
 	rtl_fe_tunnel_exit(fe);
@@ -5000,6 +5310,7 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	struct rtl_fe_dest_mac *dm, *dm_next;
 	struct rtl_fe_flow *flow, *flow_next;
 	struct rtl_fe_port *port, *next;
+	unsigned int i;
 
 	if (!fe)
 		return;
@@ -5007,17 +5318,32 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	debugfs_remove_recursive(fe->debugfs);
 	unregister_netdevice_notifier(&fe->netdev_nb);
 	unregister_netevent_notifier(&fe->neigh_nb);
-	cancel_work_sync(&fe->neigh_work);
-	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	rtl_fe_bridge_stop(fe->bridge);
+	rtl_fe_mcast_l3_stop(fe->mcast_l3);
+	cancel_delayed_work_sync(&fe->cleanup_work);
+	rtl_fe_napt6_exit(fe);
 	mutex_lock(&fe->lock);
 	rtl_fe_disable_locked(fe);
 	mutex_unlock(&fe->lock);
-	rtl_fe_cls_exit(fe);
-	rtl_fe_napt6_exit(fe);
-	cancel_delayed_work_sync(&fe->cleanup_work);
 	cancel_delayed_work_sync(&fe->acct_work);
 	cancel_delayed_work_sync(&fe->age_work);
+	cancel_work_sync(&fe->neigh_work);
+	cancel_delayed_work_sync(&fe->cleanup_work);
+	rtl_fe_cls_exit(fe);
+	for (i = 0; i < FE_INTERFACES; i++) {
+		struct net *net;
+
+		net = read_pnet(&fe->interfaces[i].acct.net);
+		memset(&fe->interfaces[i].acct, 0,
+		       sizeof(fe->interfaces[i].acct));
+		if (net)
+			put_net(net);
+		net = read_pnet(&fe->rx_acct[i].chain.net);
+		memset(&fe->rx_acct[i].chain, 0,
+		       sizeof(fe->rx_acct[i].chain));
+		if (net)
+			put_net(net);
+	}
 	if (fe->mirror_enabled) {
 		mutex_lock(&fe->lock);
 		fe->mirror_enabled = false;

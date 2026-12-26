@@ -49,27 +49,34 @@ static int rtl_ni_mib_read_raw(struct rtl9617c_ni *ni, unsigned int port,
 
 	for (dir = 0; dir < 2; dir++) {
 		unsigned int access = dir ? RTL_NI_TXMIB_ACCESS : RTL_NI_RXMIB_ACCESS;
+		enum rtl_ne_ind_chan chan = dir ? RTL_NE_IND_NI_TXMIB :
+						  RTL_NE_IND_NI_RXMIB;
 		u64 *out = raw + dir * RTL9617C_NI_MIB_RX;
 
 		for (index = 0; index < RTL9617C_NI_MIB_RX; index++) {
+			u32 words[2] = { };
+			unsigned int count = index >= MIB_RX_BYTES ? 2 : 1;
+
 			if (rtl_ni_mib_skip(dir, index)) {
 				out[index] = 0;
 				continue;
 			}
-			ret = rtl_ne_table_read(ni->regs, access, (port << 5) | index);
+			ret = rtl_ne_ind_read_desc(&ni->ind, chan, access,
+						   RTL_NI_INDIRECT_ACCESS |
+						   (port << 5) | index,
+						   RTL_NI_INDIRECT_BUSY,
+						   access + RTL_NI_MIB_DATA_LO,
+						   words, count);
 			if (ret)
 				return ret;
-			out[index] = rtl_ni_read(ni, access + RTL_NI_MIB_DATA_LO);
-			if (index >= MIB_RX_BYTES)
-				out[index] |= (u64)rtl_ni_read(ni, access +
-							       RTL_NI_MIB_DATA_HI) << 32;
+			out[index] = ((u64)words[1] << 32) | words[0];
 		}
 	}
 	return 0;
 }
 
 #include <linux/delay.h>
-#include <linux/u64_stats_sync.h>
+#include <linux/seqlock.h>
 #include "ni_ext.h"
 
 #define RTL_NI_TOTAL_PORT_SLOTS		8
@@ -78,7 +85,7 @@ static int rtl_ni_mib_read_raw(struct rtl9617c_ni *ni, unsigned int port,
 #define RTL_NI_XGE_CNT_MASK		GENMASK_ULL(47, 0)
 
 struct rtl_ni_mib_stats_cache {
-	struct u64_stats_sync syncp;
+	seqlock_t seq;
 	struct rtnl_link_stats64 stats;
 	u64 p6_mib[RTL_NI_XGE_MIB_COUNTERS];
 	u64 p6_prev[RTL_NI_XGE_MIB_COUNTERS];
@@ -147,36 +154,25 @@ static const char * const rtl_ni_xge_mib_names[RTL_NI_XGE_MIB_COUNTERS] = {
 	"tx_pfc_frames",
 };
 
-static int rtl_ni_mib_wait(struct rtl9617c_ni *ni, u32 reg)
-{
-	int retries = 10000;
-
-	while (rtl_ni_read(ni, reg) & RTL_NI_MIB_ACCESS_BIT) {
-		if (!--retries)
-			return -ETIMEDOUT;
-		cpu_relax();
-	}
-
-	return 0;
-}
-
 static int rtl_ni_ge_read_cnt_ro(struct rtl9617c_ni *ni, u32 access_reg,
 				 unsigned int port, u32 id, u64 *val)
 {
-	u32 hi = 0, lo;
+	enum rtl_ne_ind_chan chan = access_reg == RTL_NI_TXMIB_ACCESS ?
+				    RTL_NE_IND_NI_TXMIB : RTL_NE_IND_NI_RXMIB;
+	u32 words[2] = { };
+	unsigned int count = id >= MIB_RX_BYTES ? 2 : 1;
 	int ret;
 
-	rtl_ni_write(ni, access_reg,
-		     RTL_NI_MIB_ACCESS_BIT | ((port & 0x7) << 5) | (id & 0x1f));
-	ret = rtl_ni_mib_wait(ni, access_reg);
+	ret = rtl_ne_ind_read_desc(&ni->ind, chan, access_reg,
+				   RTL_NI_MIB_ACCESS_BIT |
+				   ((port & 0x7) << 5) | (id & 0x1f),
+				   RTL_NI_MIB_ACCESS_BIT,
+				   access_reg + RTL_NI_MIB_DATA_LO,
+				   words, count);
 	if (ret)
 		return ret;
 
-	lo = rtl_ni_read(ni, access_reg + RTL_NI_MIB_DATA_LO);
-	if (id >= MIB_RX_BYTES)
-		hi = rtl_ni_read(ni, access_reg + RTL_NI_MIB_DATA_HI);
-	*val = ((u64)hi << 32) | lo;
-
+	*val = ((u64)words[1] << 32) | words[0];
 	return 0;
 }
 
@@ -213,19 +209,27 @@ static int rtl_ni_p6_read_cnt(struct rtl9617c_ni *ni, u32 cnt_id, u64 *val)
 	u32 hi, lo;
 	int ret;
 
-	rtl_ni_write(ni, RTL_NI_XGE_MAC_STATS_DATA1, 0);
-	rtl_ni_write(ni, RTL_NI_XGE_MAC_STATS_DATA0, 0);
-	rtl_ni_write(ni, RTL_NI_XGE_MAC_STATS_ACCESS,
-		     RTL_NI_MIB_ACCESS_BIT | (cnt_id & 0x3f));
-	ret = rtl_ni_mib_wait(ni, RTL_NI_XGE_MAC_STATS_ACCESS);
+	rtl_ne_ind_lock(&ni->ind, RTL_NE_IND_NI_XGE_MIB);
+	ret = rtl_ne_ind_wait_locked(&ni->ind, RTL_NE_IND_NI_XGE_MIB,
+				     RTL_NI_XGE_MAC_STATS_ACCESS,
+				     RTL_NI_MIB_ACCESS_BIT);
 	if (ret)
-		return ret;
-
-	hi = rtl_ni_read(ni, RTL_NI_XGE_MAC_STATS_DATA1) & 0xffff;
-	lo = rtl_ni_read(ni, RTL_NI_XGE_MAC_STATS_DATA0);
+		goto out;
+	rtl_ni_io_write(ni, RTL_NI_XGE_MAC_STATS_DATA1, 0);
+	rtl_ni_io_write(ni, RTL_NI_XGE_MAC_STATS_DATA0, 0);
+	rtl_ni_io_write(ni, RTL_NI_XGE_MAC_STATS_ACCESS,
+			RTL_NI_MIB_ACCESS_BIT | (cnt_id & 0x3f));
+	ret = rtl_ne_ind_wait_locked(&ni->ind, RTL_NE_IND_NI_XGE_MIB,
+				     RTL_NI_XGE_MAC_STATS_ACCESS,
+				     RTL_NI_MIB_ACCESS_BIT);
+	if (ret)
+		goto out;
+	hi = rtl_ni_io_read(ni, RTL_NI_XGE_MAC_STATS_DATA1) & 0xffff;
+	lo = rtl_ni_io_read(ni, RTL_NI_XGE_MAC_STATS_DATA0);
 	*val = ((u64)hi << 32) | lo;
-
-	return 0;
+out:
+	rtl_ne_ind_unlock(&ni->ind, RTL_NE_IND_NI_XGE_MIB);
+	return ret;
 }
 
 static int rtl_ni_mib_p6_update_locked(struct rtl9617c_ni *ni)
@@ -281,12 +285,7 @@ static int rtl_ni_mib_p6_update_locked(struct rtl9617c_ni *ni)
 		  c->p6_mib[0x16];
 	err_total = max_t(u64, c->p6_mib[0x0f], crc_err + align_err + len_err);
 
-	if (!c->p6_init) {
-		u64_stats_init(&c->syncp);
-		c->p6_init = true;
-	}
-
-	u64_stats_update_begin(&c->syncp);
+	write_seqlock_bh(&c->seq);
 	c->stats.rx_packets = c->p6_mib[0x03];
 	c->stats.tx_packets = c->p6_mib[0x00];
 	c->stats.rx_bytes = c->p6_mib[0x04];
@@ -298,7 +297,10 @@ static int rtl_ni_mib_p6_update_locked(struct rtl9617c_ni *ni)
 	c->stats.rx_errors = err_total;
 	c->stats.rx_dropped = c->p6_mib[0x27] + c->p6_mib[0x28];
 	c->stats.tx_errors = c->p6_mib[0x0b];
-	u64_stats_update_end(&c->syncp);
+	write_sequnlock_bh(&c->seq);
+
+	if (!c->p6_init)
+		smp_store_release(&c->p6_init, true);
 
 	return 0;
 }
@@ -382,14 +384,14 @@ void rtl_ni_mib_record_ge(unsigned int port, const u64 *v)
 	struct rtl_ni_mib_stats_cache *c;
 	u64 total[16], rx_pkts, tx_pkts, rx_crc, rx_len, rx_err, tx_err;
 	unsigned int i;
+	bool first;
 
 	if (port >= RTL_NI_GE_PORTS && port != RTL_NI_PORT_PON)
 		return;
 
 	c = &rtl_ni_stats_cache[port];
-	if (!c->ge_init) {
-		u64_stats_init(&c->syncp);
-		c->ge_init = true;
+	first = !c->ge_init;
+	if (first) {
 		memcpy(c->snap_prev, v, sizeof(c->snap_prev));
 		memcpy(c->snap_total, v, sizeof(c->snap_total));
 	} else {
@@ -409,7 +411,7 @@ void rtl_ni_mib_record_ge(unsigned int port, const u64 *v)
 	tx_pkts = total[10] + total[11] + total[12];
 	tx_err = total[13];
 
-	u64_stats_update_begin(&c->syncp);
+	write_seqlock_bh(&c->seq);
 	c->stats.rx_packets = rx_pkts;
 	c->stats.tx_packets = tx_pkts;
 	c->stats.rx_bytes = total[9];
@@ -419,7 +421,10 @@ void rtl_ni_mib_record_ge(unsigned int port, const u64 *v)
 	c->stats.rx_length_errors = rx_len;
 	c->stats.rx_errors = rx_err;
 	c->stats.tx_errors = tx_err;
-	u64_stats_update_end(&c->syncp);
+	write_sequnlock_bh(&c->seq);
+
+	if (first)
+		smp_store_release(&c->ge_init, true);
 }
 
 void rtl_ni_get_stats64(struct net_device *dev,
@@ -428,6 +433,7 @@ void rtl_ni_get_stats64(struct net_device *dev,
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
 	struct rtl_ni_mib_stats_cache *c;
 	unsigned int start;
+	bool ready;
 
 	if (port->id >= RTL_NI_TOTAL_PORT_SLOTS) {
 		netdev_stats_to_stats64(stats, &dev->stats);
@@ -435,15 +441,18 @@ void rtl_ni_get_stats64(struct net_device *dev,
 	}
 
 	c = &rtl_ni_stats_cache[port->id];
-	if (port->id == RTL_NI_PORT_P6 ? !c->p6_init : !c->ge_init) {
+	ready = port->id == RTL_NI_PORT_P6 ?
+		smp_load_acquire(&c->p6_init) :
+		smp_load_acquire(&c->ge_init);
+	if (!ready) {
 		netdev_stats_to_stats64(stats, &dev->stats);
 		return;
 	}
 
 	do {
-		start = u64_stats_fetch_begin(&c->syncp);
+		start = read_seqbegin(&c->seq);
 		*stats = c->stats;
-	} while (u64_stats_fetch_retry(&c->syncp, start));
+	} while (read_seqretry(&c->seq, start));
 }
 
 int rtl_ni_mib_port_stats64(struct rtl9617c_ni *ni, unsigned int port,
@@ -485,10 +494,10 @@ int rtl_ni_mib_update(struct rtl9617c_ni *ni, unsigned int port)
 		return ret;
 	c = &rtl_ni_stats_cache[port];
 	if (!c->mib_init) {
-		c->mib_init = true;
 		memcpy(c->ge_prev, raw, sizeof(raw));
 		memcpy(ni->mib[port], raw,
 		       RTL9617C_NI_MIB_COUNTERS * sizeof(u64));
+		smp_store_release(&c->mib_init, true);
 	} else {
 		for (i = 0; i < RTL9617C_NI_MIB_COUNTERS; i++) {
 			bool wide = (i % RTL9617C_NI_MIB_RX) >= MIB_RX_BYTES;
@@ -530,6 +539,14 @@ static void rtl_ni_mib_work(struct work_struct *work)
 
 void rtl_ni_mib_init(struct rtl9617c_ni *ni)
 {
+	unsigned int i;
+
+	mutex_lock(&ni->mib_lock);
+	memset(rtl_ni_stats_cache, 0, sizeof(rtl_ni_stats_cache));
+	for (i = 0; i < RTL_NI_TOTAL_PORT_SLOTS; i++)
+		seqlock_init(&rtl_ni_stats_cache[i].seq);
+	mutex_unlock(&ni->mib_lock);
+
 	INIT_DELAYED_WORK(&ni->mib_work, rtl_ni_mib_work);
 	schedule_delayed_work(&ni->mib_work, msecs_to_jiffies(250));
 }

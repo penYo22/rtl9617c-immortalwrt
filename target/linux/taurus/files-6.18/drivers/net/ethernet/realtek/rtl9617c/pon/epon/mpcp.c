@@ -82,7 +82,7 @@ static u32 rtl_pon_llid_mask(struct rtl9617c_pon *pon)
 	return GENMASK(pon->llid_count - 1, 0);
 }
 
-static int rtl_mpcp_remove_mac(struct rtl9617c_pon *pon, unsigned int mac)
+int rtl_mpcp_remove_mac(struct rtl9617c_pon *pon, unsigned int mac)
 {
 	unsigned int i;
 	int ret;
@@ -133,7 +133,7 @@ static void rtl_mpcp_write(void *context, unsigned int reg, unsigned int value)
 
 void rtl_mpcp_refresh(struct rtl9617c_pon *pon)
 {
-	u32 flags = readl(pon->mac + MPCP_IRQ) & MPCP_EVENT_MASK;
+	u32 flags = readl(pon->mac + MPCP_IRQ) & readl(pon->mac + MPCP_IE);
 	u32 registered;
 	unsigned int i;
 	const struct rtl_mpcp_io io = {pon, rtl_mpcp_read, rtl_mpcp_write};
@@ -262,7 +262,7 @@ static irqreturn_t rtl_mpcp_irq_thread(int irq, void *data)
 		pon->optical_irq_count++;
 		writel(optical, pon->optical_irq);
 		if (rtl_pon_mode_is_epon(pon->mode) && pon->mac_prepared &&
-		    rtl_pon_epon_mac_ready(pon))
+		    rtl_pon_epon_mac_ready(pon) && pon->mpcp_enabled)
 			rtl_mpcp_refresh(pon);
 		else if (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON)
 			rtl_pon_xgpon_optical_irq(pon, optical);
@@ -272,7 +272,8 @@ static irqreturn_t rtl_mpcp_irq_thread(int irq, void *data)
 			if (rtl_pon_epon_mac_ready(pon)) {
 				pon->mpcp_irq_count++;
 				rtl_epon_link_events(pon);
-				rtl_mpcp_refresh(pon);
+				if (pon->mpcp_enabled)
+					rtl_mpcp_refresh(pon);
 				writel(BIT(3), pon->mac + GLB_IRQ);
 			}
 		} else if (pon->mode == RTL_PON_GPON) {
@@ -442,3 +443,65 @@ unlock:
 	mutex_unlock(&pon->lock);
 	return ret;
 }
+
+/*
+ * Per-LLID epoch-guarded MPCP deregister primitive (matching stock
+ * dal_rt_rtl8277c_raw_epon_mpcp_registration_set(enable=0)).  Asserts the
+ * per-MAC OFFLINE bit so only the target LLID drops and re-registers via
+ * rtl_mpcp_work(), without disturbing global mpcp_enabled or sibling LLIDs.
+ */
+int rtl_pon_epon_deregister(struct rtl9617c_pon *pon, const u8 *data, size_t count)
+{
+	unsigned int channel;
+	u32 status;
+	int ret = 0;
+
+	if (count != 9)
+		return -EINVAL;
+	channel = data[0];
+	mutex_lock(&pon->control_lock);
+	mutex_lock(&pon->lock);
+	if (!rtl_pon_mode_is_epon(pon->mode)) {
+		ret = -EOPNOTSUPP;
+	} else if (channel >= pon->llid_count) {
+		ret = -EINVAL;
+	} else if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon) ||
+		   !pon->mpcp_enabled || !(pon->registered & BIT(channel))) {
+		ret = -EAGAIN;
+	} else if (get_unaligned_be64(data + 1) != pon->epon_llid_epoch[channel]) {
+		ret = -ESTALE;
+	} else {
+		dev_info(pon->dev, "MPCP LLID%u deregister requested\n", channel);
+		pon->epon_holdover_pending &= ~BIT(channel);
+		pon->epon_holdover_active &= ~BIT(channel);
+		rtl_pon_update(pon->mac + OFFLINE, BIT(channel), BIT(channel));
+		ret = readl_poll_timeout(pon->mac + REGISTER_STATUS, status,
+					 !(status & BIT(channel)), 100, 100000);
+		rtl_mpcp_refresh(pon);
+		if (pon->registered & BIT(channel)) {
+			/* Hardware did not drop the LLID within 100 ms; release
+			 * OFFLINE so the channel is not left latched offline. */
+			rtl_pon_update(pon->mac + OFFLINE, BIT(channel), 0);
+			if (!ret)
+				ret = -EIO;
+		} else {
+			ret = 0;
+			mod_delayed_work(system_wq, &pon->mpcp_work,
+					 msecs_to_jiffies(500));
+		}
+	}
+	mutex_unlock(&pon->lock);
+	mutex_unlock(&pon->control_lock);
+	return ret;
+}
+
+static ssize_t epon_deregister_write(struct file *file, struct kobject *kobj,
+				     const struct bin_attribute *attr, char *buf,
+				     loff_t offset, size_t count)
+{
+	if (offset)
+		return -EINVAL;
+	return rtl_pon_epon_deregister(dev_get_drvdata(kobj_to_dev(kobj)),
+				       buf, count) ?: count;
+}
+BIN_ATTR(epon_deregister, 0200, NULL, epon_deregister_write, 0);

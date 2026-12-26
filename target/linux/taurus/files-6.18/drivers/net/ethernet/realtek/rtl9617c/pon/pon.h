@@ -109,6 +109,7 @@ struct rtl9617c_pon {
 	u32 control_off;
 	void __iomem *control;
 	void __iomem *mac;
+	size_t mac_size;
 	void __iomem *epon_control;
 	void __iomem *gpon_control;
 	void __iomem *serdes_init;
@@ -134,7 +135,9 @@ struct rtl9617c_pon {
 	bool xgpon_watchdog_armed, xgpon_restore_pending;
 	u8 xgpon_watchdog_busy;
 	bool xgpon_rogue_pending;
-	u32 xgpon_rogue_last_ms, xgpon_rogue_count[2];
+	u32 xgpon_rogue_count[2];
+	unsigned long xgpon_rogue_last;
+	bool xgpon_rogue_seen;
 	unsigned long xgpon_health_at, xgpon_restore_at;
 	u32 xgpon_health_state, xgpon_health_grants, xgpon_health_matches, xgpon_health_no_grants;
 	u64 xgpon_mac_resets, xgpon_health_fec, xgpon_health_sn;
@@ -363,6 +366,7 @@ void rtl_pon_epon_tx_init(struct rtl9617c_pon *pon);
 int rtl_pon_epon_tx_control(struct rtl9617c_pon *pon, const u8 *data, size_t count);
 int rtl_pon_epon_holdover_set(struct rtl9617c_pon *pon, const u8 *data, size_t count);
 int rtl_pon_epon_sla_set(struct rtl9617c_pon *pon, const u8 *data, size_t count);
+int rtl_pon_epon_deregister(struct rtl9617c_pon *pon, const u8 *data, size_t count);
 int rtl_pon_mpcp_stop_locked(struct rtl9617c_pon *pon);
 int rtl_pon_mpcp_configure_locked(struct rtl9617c_pon *pon);
 int rtl_pon_pdc_configure_locked(struct rtl9617c_pon *pon);

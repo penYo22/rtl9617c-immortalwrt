@@ -12,8 +12,10 @@
 #include <linux/rhashtable.h>
 #include <linux/workqueue.h>
 #include <net/flow_offload.h>
+#include <net/net_namespace.h>
 
 #include "rtl9617c_regs.h"
+#include "rtl9617c_ind.h"
 #include "fe.h"
 #include "fe_hw.h"
 
@@ -39,6 +41,7 @@
 #define FE_SOURCE_WIFI			18
 #define FE_WIFI_MASKS			4
 
+struct rtl_fe_binding;
 struct rtl_fe_bridge;
 struct rtl_fe_cls_state;
 struct rtl_fe_mcast;
@@ -96,6 +99,7 @@ struct rtl_fe_acct_dev {
 };
 
 struct rtl_fe_acct_chain {
+	possible_net_t net;
 	u8 count;
 	struct rtl_fe_acct_dev devs[FE_ACCT_MAX_DEVS];
 };
@@ -145,6 +149,7 @@ struct rtl_fe_flow {
 	unsigned long lastused;
 	struct rtl_fe_port *input;
 	struct rtl_fe_port *output;
+	struct rtl_fe_binding *binding;
 	struct rtl_fe_dest_mac *dest_mac;
 	enum rtl_fe_rule_kind kind;
 	unsigned int hash_index;
@@ -170,6 +175,7 @@ struct rtl_fe_flow {
 	unsigned int bridge_index;
 	unsigned int bridge_ingress;
 	unsigned int bridge_egress;
+	unsigned long bridge_lastused;
 	u16 bridge_vid;
 	u16 bridge_ppp_protocol;
 	u8 bridge_tags;
@@ -225,6 +231,7 @@ struct rtl_fe_rule {
 	struct rtl_fe_action action;
 	struct rtl_fe_port *input;
 	struct rtl_fe_port *output;
+	struct rtl_fe_binding *binding;
 	struct rtl_fe_vlan vlan[2];
 	u8 vlan_count;
 	bool vlan_exact;
@@ -278,6 +285,7 @@ struct rtl_fe_rule {
 struct rtl_fe {
 	struct device *dev;
 	struct regmap *regs;
+	struct rtl_ne_ind *ind;
 	/* L3TE flow policer register layer (&struct rtl9617c_ni::te).  NULL when
 	 * the NI side did not hand one over; FLOW_ACTION_POLICE is then refused
 	 * with -EOPNOTSUPP instead of being silently ignored.
@@ -285,6 +293,9 @@ struct rtl_fe {
 	struct rtl_te_flow *te;
 	void __iomem *axi;
 	struct mutex lock;
+	struct mutex age_lock;
+	struct mutex acct_lock;
+	struct mutex mirror_lock;
 	struct delayed_work cleanup_work;
 	struct delayed_work acct_work;
 	struct delayed_work age_work;
@@ -315,7 +326,6 @@ struct rtl_fe {
 	bool enabled;
 	bool prepared;
 	bool napt6_active;
-	bool dual_hdr_active;
 	bool lan_deepq;
 	bool mirror_enabled;
 	bool mirror_selective;
@@ -340,6 +350,7 @@ struct rtl_fe {
 	u32 lpb3_saved[RTL_FE_LPB_WORDS];
 	u32 dual_dos_saved;
 	u32 l2tp_sport_saved;
+	u32 l2tm_es_ctrl_saved;
 	u16 l2tp_alt_sport;
 	unsigned int l2tp_alt_refs;
 	struct rtl_fe_mac source_macs[FE_SOURCE_MACS];
@@ -404,6 +415,7 @@ static inline bool rtl_fe_use_deep_queue(const struct rtl_fe *fe,
 }
 
 struct rtl_fe_port *rtl_fe_port_find(struct rtl_fe *fe, struct net_device *netdev);
+struct rtl_fe_flow *rtl_fe_flow_find(struct rtl_fe *fe, unsigned long cookie);
 int rtl_fe_vlan_tpid(__be16 protocol);
 int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *rule,
 		   unsigned long cookie, struct rtl_fe_flow **out);

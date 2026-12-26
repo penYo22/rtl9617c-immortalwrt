@@ -325,18 +325,6 @@ static int rtl_fe_dual_parse_hex(const char *hex, u32 words[RTL_FE_DUAL_WORDS])
 	return 0;
 }
 
-static int rtl_fe_dual_wait(struct rtl_fe *fe)
-{
-	unsigned int i;
-
-	for (i = 0; i < RTL_FE_DUAL_POLL_COUNT; i++) {
-		if (!(rtl_fe_read(fe, RTL_FE_DUAL_CMD) & RTL_FE_DUAL_BUSY))
-			return 0;
-		udelay(1);
-	}
-	return -ETIMEDOUT;
-}
-
 static u32 rtl_fe_dual_index_mask(u32 select)
 {
 	return select == RTL_FE_DUAL_SEL_FMR ? RTL_FE_DUAL_FMR_INDEX_MASK :
@@ -366,22 +354,12 @@ static void rtl_fe_dual_content_swap(u32 dst[RTL_FE_DUAL_WORDS],
 static int rtl_fe_dual_hw_read(struct rtl_fe *fe, u32 select,
 			       unsigned int index, u32 words[RTL_FE_DUAL_WORDS])
 {
-	unsigned int i;
-	int ret;
-
-	rtl_fe_write(fe, RTL_FE_DUAL_CMD,
-		     RTL_FE_DUAL_CMD_READ | select |
-		     (index & rtl_fe_dual_index_mask(select)));
-	ret = rtl_fe_dual_wait(fe);
-	if (ret)
-		return ret;
-	/* __l3pe_dual_hw_entry_get orders the data reads behind a dmb oshld;
-	 * rmb() is the Linux load-barrier equivalent.
-	 */
-	rmb();
-	for (i = 0; i < RTL_FE_DUAL_WORDS; i++)
-		words[i] = rtl_fe_read(fe, RTL_FE_DUAL_DATA(i));
-	return 0;
+	return rtl_ne_ind_read_desc(fe->ind, RTL_NE_IND_L3FE_DUAL,
+				    RTL_FE_DUAL_CMD,
+				    RTL_FE_DUAL_CMD_READ | select |
+				    (index & rtl_fe_dual_index_mask(select)),
+				    RTL_FE_DUAL_BUSY, RTL_FE_DUAL_DATA(0),
+				    words, RTL_FE_DUAL_WORDS);
 }
 
 static int rtl_fe_dual_hw_write(struct rtl_fe *fe, u32 select,
@@ -389,32 +367,24 @@ static int rtl_fe_dual_hw_write(struct rtl_fe *fe, u32 select,
 				const u32 words[RTL_FE_DUAL_WORDS])
 {
 	u32 readback[RTL_FE_DUAL_WORDS];
-	unsigned int i;
+	u32 idx = select | (index & rtl_fe_dual_index_mask(select));
 	int ret;
 
-	/* __l3pe_dual_hw_entry_set writes buf[0] at 0x3588 and walks down to
-	 * buf[15] at 0x354c; the command word is written last.
-	 */
-	for (i = 0; i < RTL_FE_DUAL_WORDS; i++)
-		rtl_fe_write(fe, RTL_FE_DUAL_DATA(i), words[i]);
-	/* The OEM puts a dmb oshst between the data words and the command
-	 * word so the table engine cannot latch a half-updated entry.
-	 */
-	wmb();
-	rtl_fe_write(fe, RTL_FE_DUAL_CMD,
-		     RTL_FE_DUAL_CMD_WRITE | select |
-		     (index & rtl_fe_dual_index_mask(select)));
-	ret = rtl_fe_dual_wait(fe);
-	if (ret)
-		return ret;
-
-	/* The OEM does not read back, but a shared window with three tables is
-	 * exactly where a wrong select bit stays silent; verify the entry.
-	 * The hardware FMR RAM is 81 bits wide (word0, word1 and word2[16:0]),
-	 * so reading back a cleared FMR entry (all 0xffffffff written) yields
-	 * 0x0001ffff in word2 and 0 in words 3..15 on real silicon.
-	 */
-	ret = rtl_fe_dual_hw_read(fe, select, index, readback);
+	rtl_ne_ind_lock(fe->ind, RTL_NE_IND_L3FE_DUAL);
+	ret = rtl_ne_ind_write_desc_locked(fe->ind, RTL_NE_IND_L3FE_DUAL,
+					   RTL_FE_DUAL_CMD,
+					   RTL_FE_DUAL_CMD_WRITE | idx,
+					   RTL_FE_DUAL_BUSY,
+					   RTL_FE_DUAL_DATA(0), words,
+					   RTL_FE_DUAL_WORDS);
+	if (!ret)
+		ret = rtl_ne_ind_read_desc_locked(fe->ind, RTL_NE_IND_L3FE_DUAL,
+						  RTL_FE_DUAL_CMD,
+						  RTL_FE_DUAL_CMD_READ | idx,
+						  RTL_FE_DUAL_BUSY,
+						  RTL_FE_DUAL_DATA(0), readback,
+						  RTL_FE_DUAL_WORDS);
+	rtl_ne_ind_unlock(fe->ind, RTL_NE_IND_L3FE_DUAL);
 	if (ret)
 		return ret;
 	if (select == RTL_FE_DUAL_SEL_FMR) {
@@ -1492,12 +1462,26 @@ static int rtl_fe_tunnel_build_words(struct rtl_fe *fe,
 {
 	struct rtl_fe_dual_control profile;
 	struct rtl_fe_tunnel *t = fe ? fe->tunnel : NULL;
+	bool sixrd_remap = false;
+	u8 sixrd_pre_len = 0;
+	u8 sixrd_suf_bit = RTL_FE_DUAL_6RD_SUF_STR_BIT;
+	u8 mapt_pre_len_bits = 64;
+	u8 mapt_drf_ver = 0;
 
 	memset(content_words, 0, RTL_FE_DUAL_BYTES);
 	if (content_words2)
 		memset(content_words2, 0, RTL_FE_DUAL_BYTES);
 	if (two_slots)
 		*two_slots = false;
+	if (t) {
+		mutex_lock(&t->lock);
+		sixrd_remap = t->sixrd_dip_remap;
+		sixrd_pre_len = t->sixrd_pre_len;
+		sixrd_suf_bit = t->sixrd_suf_bit;
+		mapt_pre_len_bits = t->mapt_pre_len_bits;
+		mapt_drf_ver = t->mapt_drf_ver;
+		mutex_unlock(&t->lock);
+	}
 
 	switch (key->type) {
 	case RTL_FE_DUAL_TYPE_IP4INIP6:
@@ -1520,9 +1504,9 @@ static int rtl_fe_tunnel_build_words(struct rtl_fe *fe,
 		return 0;
 	case RTL_FE_DUAL_TYPE_6RD:
 		rtl_fe_dual_control_preset_6rd(&profile);
-		if (t && t->sixrd_dip_remap) {
-			profile.sixrd_dip_pre_len = t->sixrd_pre_len & 0x1f;
-			profile.sixrd_dip_suf_str_bit = t->sixrd_suf_bit & 0x3f;
+		if (sixrd_remap) {
+			profile.sixrd_dip_pre_len = sixrd_pre_len & 0x1f;
+			profile.sixrd_dip_suf_str_bit = sixrd_suf_bit & 0x3f;
 		}
 		rtl_fe_dual_control_pack(control_words, &profile);
 		if (!key->decap) {
@@ -1536,9 +1520,8 @@ static int rtl_fe_tunnel_build_words(struct rtl_fe *fe,
 		}
 		return 0;
 	case RTL_FE_DUAL_TYPE_MAPT:
-		rtl_fe_dual_control_preset_mapt_ex(
-			&profile, t ? t->mapt_pre_len_bits : 64,
-			t ? t->mapt_drf_ver : 0);
+		rtl_fe_dual_control_preset_mapt_ex(&profile, mapt_pre_len_bits,
+						   mapt_drf_ver);
 		rtl_fe_dual_control_pack(control_words, &profile);
 		if (!key->decap) {
 			content_words[0] = RTL_FE_DUAL_DSLITE_WORD0;
@@ -2145,8 +2128,10 @@ int rtl_fe_tunnel_vxlan_dport_ensure(struct rtl_fe *fe, u16 dport)
 		    t->vxlan_dports[i] == RTL_FE_L3PP_VXLAN_DPORT_DFT)
 			slot = i;
 	}
-	if (slot < 0)
-		slot = RTL_FE_L3PP_VXLAN_DPORT_SLOTS - 1;
+	if (slot < 0) {
+		mutex_unlock(&t->lock);
+		return -ENOSPC;
+	}
 	t->vxlan_dports[slot] = dport;
 	rtl_fe_vxlan_write_dports_locked(fe);
 	mutex_unlock(&t->lock);
@@ -2272,12 +2257,15 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 	struct rtl_fe *fe = s->private;
 	struct rtl_fe_tunnel *t = fe->tunnel;
 	u32 words[RTL_FE_DUAL_WORDS];
-	char line[RTL_FE_DUAL_LAST_LEN];
+	char *line;
 	unsigned int i, p, refs;
 	int ret;
 
 	if (!t)
 		return -ENODEV;
+	line = kmalloc(RTL_FE_DUAL_LAST_LEN, GFP_KERNEL);
+	if (!line)
+		return -ENOMEM;
 
 	mutex_lock(&t->lock);
 	seq_printf(s, "ready=%u dual_hdr=%u ecn_check=%u 6rd_remap=%u(pre=%u,suf=%u) mapt=(pre=%u,fmr=%u,drf=%u) vxlan_sport=%u..%u vxlan_dport0=%u last: %s\n",
@@ -2322,7 +2310,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 			seq_printf(s, "content %u read failed: %d\n", i, ret);
 			continue;
 		}
-		rtl_fe_dual_format_content(line, sizeof(line), i,
+		rtl_fe_dual_format_content(line, RTL_FE_DUAL_LAST_LEN, i,
 					   &t->content_slot[i], words);
 		seq_puts(s, line);
 	}
@@ -2335,7 +2323,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 			seq_printf(s, "control %u read failed: %d\n", i, ret);
 			continue;
 		}
-		rtl_fe_dual_format_control(line, sizeof(line), i,
+		rtl_fe_dual_format_control(line, RTL_FE_DUAL_LAST_LEN, i,
 					   &t->control_slot[i], words);
 		seq_puts(s, line);
 	}
@@ -2347,7 +2335,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 			seq_printf(s, "fmr %u read failed: %d\n", i, ret);
 			continue;
 		}
-		rtl_fe_dual_format_fmr(line, sizeof(line), i,
+		rtl_fe_dual_format_fmr(line, RTL_FE_DUAL_LAST_LEN, i,
 				       &t->fmr_slot[i], words);
 		seq_puts(s, line);
 	}
@@ -2377,6 +2365,7 @@ static int rtl_fe_dual_show(struct seq_file *s, void *unused)
 		seq_putc(s, '\n');
 	}
 	mutex_unlock(&t->lock);
+	kfree(line);
 	return 0;
 }
 
@@ -2435,6 +2424,29 @@ static int rtl_fe_dual_parse_type(const char *token, unsigned int *type)
 		return 0;
 	}
 	return -EINVAL;
+}
+
+static int rtl_fe_dual_parse_6rd_args(char **cursor, unsigned int *pre,
+				      bool *have_pre, unsigned int *suf,
+				      bool *have_suf)
+{
+	char *token;
+
+	token = rtl_fe_dual_token(cursor);
+	if (!token)
+		return 0;
+	if (kstrtouint(token, 0, pre) || *pre > 31)
+		return -EINVAL;
+	*have_pre = true;
+	token = rtl_fe_dual_token(cursor);
+	if (!token)
+		return 0;
+	if (kstrtouint(token, 0, suf) || *suf > 63)
+		return -EINVAL;
+	*have_suf = true;
+	if (rtl_fe_dual_token(cursor))
+		return -EINVAL;
+	return 0;
 }
 
 static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
@@ -2756,21 +2768,19 @@ static ssize_t rtl_fe_dual_debugfs_write(struct file *file,
 	}
 
 	if (sysfs_streq(cmd, "6rd-remap")) {
-		unsigned int pre = t->sixrd_pre_len, suf = t->sixrd_suf_bit;
+		unsigned int pre = 0, suf = 0;
+		bool have_pre = false, have_suf = false;
 
 		if (index > 1)
 			return -EINVAL;
-		token = rtl_fe_dual_token(&cursor);
-		if (token) {
-			if (kstrtouint(token, 0, &pre) || pre > 31)
-				return -EINVAL;
-			token = rtl_fe_dual_token(&cursor);
-			if (token && (kstrtouint(token, 0, &suf) || suf > 63))
-				return -EINVAL;
-			if (rtl_fe_dual_token(&cursor))
-				return -EINVAL;
-		}
+		if (rtl_fe_dual_parse_6rd_args(&cursor, &pre, &have_pre,
+					       &suf, &have_suf))
+			return -EINVAL;
 		mutex_lock(&t->lock);
+		if (!have_pre)
+			pre = t->sixrd_pre_len;
+		if (!have_suf)
+			suf = t->sixrd_suf_bit;
 		t->sixrd_dip_remap = !!index;
 		t->sixrd_pre_len = pre;
 		t->sixrd_suf_bit = suf;

@@ -200,8 +200,14 @@ static void rtl_ni_irq_enable(struct rtl9617c_ni *ni, unsigned int cpu,
 			      bool enable)
 {
 	u32 mask = RTL_QM_EPP64_P_INT_EN(cpu);
+	u32 val = readl(ni->base + RTL_QM_EPP64_P3_0_INT_EN);
 
-	rtl_ni_rmw(ni, RTL_QM_EPP64_P3_0_INT_EN, mask, enable ? mask : 0);
+	if (enable)
+		val |= mask;
+	else
+		val &= ~mask;
+	writel(val, ni->base + RTL_QM_EPP64_P3_0_INT_EN);
+	readl(ni->base + RTL_QM_EPP64_P3_0_INT_EN);
 }
 
 static bool rtl_ni_is_port_dev(const struct rtl9617c_ni *ni,
@@ -230,7 +236,7 @@ static void rtl_ni_wake_ring(struct rtl9617c_ni *ni, struct rtl_ni_dma_ring *rin
 		struct rtl9617c_ni_port *port = READ_ONCE(ni->ports[id]);
 
 		if (port && netif_running(port->dev) &&
-		    q < port->dev->num_tx_queues)
+		    q < READ_ONCE(port->dev->num_tx_queues))
 			netif_tx_wake_queue(netdev_get_tx_queue(port->dev, q));
 	}
 
@@ -255,7 +261,7 @@ static void rtl_ni_stop_ring(struct rtl9617c_ni *ni, struct rtl_ni_dma_ring *rin
 		struct rtl9617c_ni_port *port = READ_ONCE(ni->ports[id]);
 
 		if (port && netif_running(port->dev) &&
-		    q < port->dev->num_tx_queues)
+		    q < READ_ONCE(port->dev->real_num_tx_queues))
 			netif_tx_stop_queue(netdev_get_tx_queue(port->dev, q));
 	}
 	if (dev && !rtl_ni_is_port_dev(ni, dev)) {
@@ -387,7 +393,8 @@ static enum hrtimer_restart rtl_ni_timer(struct hrtimer *timer)
 			}
 
 			if (ring->stopped) {
-				if (rtl_ni_dma_ring_avail(ring, 1) &&
+				if (rtl_ni_dma_ring_avail(ring,
+							  rtl_ni_dma_tx_needed()) &&
 				    rtl_ni_dma_ring_tso_avail(ring))
 					rtl_ni_wake_ring(ni, ring);
 				else
@@ -428,9 +435,10 @@ static enum hrtimer_restart rtl_ni_timer(struct hrtimer *timer)
 
 netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 			      struct sk_buff *skb,
-			      const struct rtl9617c_ni_frame *frame)
+			      const struct rtl9617c_ni_frame *frame,
+			      bool *sent)
 {
-	bool multiq = dev && dev->num_tx_queues > 1;
+	bool multiq = dev && READ_ONCE(dev->real_num_tx_queues) > 1;
 	unsigned int num_rings = ni->dma.num_rings;
 	unsigned int len = skb->len;
 	bool is_gso = skb_is_gso(skb);
@@ -441,16 +449,22 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 	u32 lso_para0 = 0;
 	int ret;
 
+	if (sent)
+		*sent = false;
+
 	if (rtl_ni_try_tx_hook(dev, skb, frame) == 0) {
 		if (dev) {
 			DEV_STATS_INC(dev, tx_packets);
 			DEV_STATS_ADD(dev, tx_bytes, len);
 		}
+		if (sent)
+			*sent = true;
 		return NETDEV_TX_OK;
 	}
 
 	if (frame->oam || frame->raw_payload || frame->prefix_length > 0 ||
-	    num_rings <= 1 || READ_ONCE(rtl_ni_tx_sg))
+	    num_rings <= 1 || !READ_ONCE(rtl_ni_tx_multivp) ||
+	    READ_ONCE(rtl_ni_tx_sg))
 		q = 0;
 	else if (multiq)
 		q = skb_get_queue_mapping(skb) % num_rings;
@@ -477,10 +491,12 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 		rtl_ni_kick_timer(ni);
 		return NETDEV_TX_BUSY;
 	}
-	if (!ret && (!rtl_ni_dma_ring_avail(ring, 1) ||
+	if (!ret && (!rtl_ni_dma_ring_avail(ring,
+					    rtl_ni_dma_tx_needed()) ||
 		     (is_gso && !rtl_ni_dma_ring_tso_avail(ring)))) {
 		rtl_ni_dma_ring_reclaim(&ni->dma, ring);
-		if (!rtl_ni_dma_ring_avail(ring, 1) ||
+		if (!rtl_ni_dma_ring_avail(ring,
+					   rtl_ni_dma_tx_needed()) ||
 		    (is_gso && !rtl_ni_dma_ring_tso_avail(ring))) {
 			rtl_ni_stop_ring(ni, ring, dev);
 			need_timer = true;
@@ -508,6 +524,8 @@ netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 			atomic_long_inc(&ni->tx_bounce_pkts);
 		if (is_gso)
 			atomic_long_inc(&ni->tx_tso_pkts);
+		if (sent)
+			*sent = true;
 		if (!consumed)
 			dev_consume_skb_any(skb);
 	}
@@ -586,7 +604,8 @@ static bool rtl_ni_tx_soft_recover(struct rtl9617c_ni *ni)
 			ring->stuck_long = false;
 		}
 		if (ring->stopped) {
-			if (rtl_ni_dma_ring_avail(ring, 1) &&
+			if (rtl_ni_dma_ring_avail(ring,
+						  rtl_ni_dma_tx_needed()) &&
 			    rtl_ni_dma_ring_tso_avail(ring)) {
 				rtl_ni_wake_ring(ni, ring);
 				any_woken = true;
@@ -640,7 +659,8 @@ static int rtl_ni_poll(struct napi_struct *napi, int budget)
 			spin_lock_irqsave(&ring->lock, flags);
 			rtl_ni_dma_ring_reclaim(&ni->dma, ring);
 			if (ring->stopped &&
-			    rtl_ni_dma_ring_avail(ring, 1) &&
+			    rtl_ni_dma_ring_avail(ring,
+						  rtl_ni_dma_tx_needed()) &&
 			    rtl_ni_dma_ring_tso_avail(ring))
 				rtl_ni_wake_ring(ni, ring);
 			spin_unlock_irqrestore(&ring->lock, flags);
@@ -701,7 +721,9 @@ static int rtl_ni_engine_start(struct rtl9617c_ni *ni)
 	u32 cfg;
 	int ret;
 
-	rtl_ni_serdes_bringup(ni);
+	ret = rtl_ni_serdes_bringup(ni);
+	if (ret)
+		return ret;
 
 	rtl_ni_write(ni, RTL_L2TM_QM_EQ_CFG, L2TM_QM_EQ_INIT);
 	rtl_ni_rmw(ni, RTL_L2TM_QM_PORT_PRVT_PROFILE(0),
@@ -945,6 +967,9 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		dev_err(dev, "devm_mutex_init(lock) failed: %d\n", ret);
 		return ret;
 	}
+	ret = devm_mutex_init(dev, &ni->wifi_radio_lock);
+	if (ret)
+		return ret;
 	ret = devm_mutex_init(dev, &ni->wifi_reset_lock);
 	if (ret) {
 		dev_err(dev, "devm_mutex_init(wifi_reset_lock) failed: %d\n",
@@ -982,6 +1007,7 @@ static int rtl_ni_probe(struct platform_device *pdev)
 			PTR_ERR(ni->regs));
 		return PTR_ERR(ni->regs);
 	}
+	rtl_ne_ind_init(&ni->ind, base);
 	ni->dma.base = devm_platform_ioremap_resource_byname(pdev, "dma");
 	if (IS_ERR(ni->dma.base)) {
 		dev_err(dev, "ioremap dma failed: %ld\n",
@@ -1140,7 +1166,7 @@ static int rtl_ni_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(dev, "rtl_te_flow_init failed: %d\n", ret);
 
-	ni->fe = rtl_fe_create(dev, ni->regs, ni->fe_axi,
+	ni->fe = rtl_fe_create(dev, ni->regs, &ni->ind, ni->fe_axi,
 			       ni->qm.lan_dq_bufs > 0, &ni->te);
 	if (IS_ERR(ni->fe)) {
 		dev_err(dev, "rtl_fe_create failed: %ld\n", PTR_ERR(ni->fe));
@@ -1152,10 +1178,12 @@ static int rtl_ni_probe(struct platform_device *pdev)
 
 	rtl_ni_ptp_init_dev(ni, dev);
 
+	rtl_ni_mib_init(ni);
 	platform_set_drvdata(pdev, ni);
 	ret = rtl_ni_ports_register(ni);
 	if (ret) {
 		dev_err_probe(dev, ret, "rtl_ni_ports_register failed\n");
+		rtl_ni_mib_exit(ni);
 		rtl_ni_ptp_cleanup();
 		rtl_te_flow_debugfs_exit(&ni->te);
 		rtl_te_flow_set_sync(&ni->te, NULL, NULL);
@@ -1164,7 +1192,6 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	rtl_ni_mib_init(ni);
 	rtl_ni_qm_register_ni(ni);
 	if (IS_REACHABLE(CONFIG_RTL9617C_WIFI)) {
 		ret = rtl_wifi_start(dev);
@@ -1180,6 +1207,7 @@ static int rtl_ni_probe(struct platform_device *pdev)
 static void rtl_ni_shutdown(struct platform_device *pdev)
 {
 	struct rtl9617c_ni *ni = platform_get_drvdata(pdev);
+	unsigned long flags;
 	unsigned int id;
 
 	if (!ni)
@@ -1189,7 +1217,6 @@ static void rtl_ni_shutdown(struct platform_device *pdev)
 		rtl_wifi_stop();
 	rtl_ni_qm_unregister_ni(ni);
 	rtl_ni_mib_exit(ni);
-	cancel_work_sync(&ni->tx_timeout_work);
 
 	rtnl_lock();
 	for (id = 0; id < RTL_NI_PORTS; id++) {
@@ -1201,6 +1228,11 @@ static void rtl_ni_shutdown(struct platform_device *pdev)
 	rtnl_unlock();
 
 	rtl_ni_l2fe_unregister_ni();
+	spin_lock_irqsave(&ni->timer_lock, flags);
+	WRITE_ONCE(ni->tx_closing, true);
+	WRITE_ONCE(ni->timer_armed, false);
+	spin_unlock_irqrestore(&ni->timer_lock, flags);
+	hrtimer_cancel(&ni->timer);
 	cancel_work_sync(&ni->tx_timeout_work);
 	mutex_lock(&ni->lock);
 	if (ni->engine_started) {
@@ -1209,13 +1241,13 @@ static void rtl_ni_shutdown(struct platform_device *pdev)
 		ni->users = 0;
 	}
 	mutex_unlock(&ni->lock);
-	WRITE_ONCE(ni->tx_closing, true);
-	hrtimer_cancel(&ni->timer);
+	rtl_te_flow_exit(ni);
 }
 
 static void rtl_ni_remove(struct platform_device *pdev)
 {
 	struct rtl9617c_ni *ni = platform_get_drvdata(pdev);
+	unsigned long flags;
 
 	if (IS_REACHABLE(CONFIG_RTL9617C_WIFI))
 		rtl_wifi_stop();
@@ -1224,6 +1256,11 @@ static void rtl_ni_remove(struct platform_device *pdev)
 	rtl_ni_ports_unregister(ni);
 	rtl_ni_ptp_cleanup();
 	rtl_ni_l2fe_unregister_ni();
+	spin_lock_irqsave(&ni->timer_lock, flags);
+	WRITE_ONCE(ni->tx_closing, true);
+	WRITE_ONCE(ni->timer_armed, false);
+	spin_unlock_irqrestore(&ni->timer_lock, flags);
+	hrtimer_cancel(&ni->timer);
 	cancel_work_sync(&ni->tx_timeout_work);
 	mutex_lock(&ni->lock);
 	if (ni->engine_started) {
@@ -1235,9 +1272,8 @@ static void rtl_ni_remove(struct platform_device *pdev)
 	rtl_te_flow_debugfs_exit(&ni->te);
 	rtl_te_flow_set_sync(&ni->te, NULL, NULL);
 	rtl_fe_destroy(ni->fe);
-	WRITE_ONCE(ni->tx_closing, true);
-	hrtimer_cancel(&ni->timer);
 	rtl_te_flow_exit(ni);
+	rtl_ne_ind_destroy(&ni->ind);
 }
 
 static const struct of_device_id rtl_ni_of_match[] = {
