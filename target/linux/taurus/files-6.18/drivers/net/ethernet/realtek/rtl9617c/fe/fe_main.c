@@ -2384,8 +2384,9 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 		.destination_port = dport,
 		.protocol = basic.key->ip_proto,
 		.ingress = port->source,
-		.llid = port->llid,
-		.mask = port->wifi_id ? RTL_FE_MASK_WIFI_L3 : RTL_FE_MASK_L3,
+		.llid = READ_ONCE(port->llid),
+		.mask = port->source == FE_SOURCE_WIFI ? RTL_FE_MASK_WIFI_L3 :
+							 RTL_FE_MASK_L3,
 	};
 
 	if (data->kind == RTL_FE_RULE_IPV6) {
@@ -2664,6 +2665,13 @@ static int rtl_fe_parse_finish(struct rtl_fe_port *port,
 {
 	struct rtl_fe *fe = port->fe;
 
+	if (port->source == FE_SOURCE_WIFI) {
+		if (!port->wifi_id)
+			return -EOPNOTSUPP;
+		data->key.llid = port->llid;
+		data->key.mask = RTL_FE_MASK_WIFI_L3;
+		data->action.check_mask = data->key.mask;
+	}
 	data->output = rtl_fe_port_find(fe, output);
 	if (!data->output || data->input == data->output)
 		return -EOPNOTSUPP;
@@ -2897,7 +2905,8 @@ static void rtl_fe_rule_key(const struct rtl_fe_rule *data,
 static bool rtl_fe_port_ready(const struct rtl_fe_port *port)
 {
 	return !port->retired && port->bindings && tc_can_offload(port->netdev) &&
-	       (port->source != FE_SOURCE_PON || port->fe->pon_attached);
+	       (port->source != FE_SOURCE_PON || port->fe->pon_attached) &&
+	       (port->source != FE_SOURCE_WIFI || port->wifi_id);
 }
 
 /* Slot number shown in the flows dump: -1 when the flow has no policer. */
@@ -3115,7 +3124,8 @@ static int rtl_fe_police_bind(struct rtl_fe *fe, struct rtl_fe_rule *data,
 		flow->pol_bound = true;
 		return 0;
 	}
-	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
+	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE ||
+	    data->action.bridge || data->action.mcast)
 		return 0;
 	return rtl_fe_hostpol_bind(fe, data, flow);
 }
@@ -3479,6 +3489,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->hash_index = index;
 	flow->crc16 = crc16;
 	flow->kind = data->kind;
+	flow->bridge_action = !!data->action.bridge;
 	flow->input = data->input;
 	flow->output = data->output;
 	flow->binding = data->binding;
@@ -3556,7 +3567,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 
 	/* Host Policing fallback for L3 flows without an explicit police action. */
 	if (!flow->pol_owned && fe->te && data->kind != RTL_FE_RULE_BRIDGE &&
-	    !data->action.mcast) {
+	    !data->action.bridge && !data->action.mcast) {
 		if (data->hostpol_resolved) {
 			if (data->hostpol_found)
 				ether_addr_copy(data->source,
@@ -3605,7 +3616,9 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		data->action.pop_l3_chk_ecn = true;
 	}
 	data->action.mirror = READ_ONCE(fe->mirror_enabled) &&
-			      !READ_ONCE(fe->mirror_selective);
+			      !READ_ONCE(fe->mirror_selective) &&
+			      data->kind != RTL_FE_RULE_BRIDGE &&
+			      !data->action.bridge;
 	flow->mirror_flow = data->action.mirror;
 	flow->deep_queue = !data->action.mcast &&
 			   (data->action.deep_queue || data->action.gem_set);
@@ -3796,6 +3809,8 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 
 		if (READ_ONCE(port->retired))
 			return -ENODEV;
+		if (port->source == FE_SOURCE_WIFI && !READ_ONCE(port->wifi_id))
+			return -EOPNOTSUPP;
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
 			return -EOPNOTSUPP;
 		flow_rule_match_meta(rule, &meta);
@@ -4104,13 +4119,45 @@ int rtl_fe_add_wifi_port(struct rtl_fe *fe, struct net_device *netdev,
 		port->destination = 16;
 		list_add_tail(&port->list, &fe->ports);
 	}
-	port->wifi_id = id;
-	port->llid = id;
+	WRITE_ONCE(port->wifi_id, id);
+	WRITE_ONCE(port->llid, id);
 	netdev->hw_features |= NETIF_F_HW_TC;
 	netdev->wanted_features |= NETIF_F_HW_TC;
 	netdev->features |= NETIF_F_HW_TC;
 	mutex_unlock(&fe->lock);
 	return 0;
+}
+
+void rtl_fe_detach_wifi_port(struct rtl_fe *fe, struct net_device *netdev)
+{
+	struct rtl_fe_port *port;
+	bool had_peers = false;
+	int ret;
+
+	if (!fe)
+		return;
+
+	mutex_lock(&fe->lock);
+	port = rtl_fe_port_find(fe, netdev);
+	if (port && port->source == FE_SOURCE_WIFI) {
+		struct rtl_fe_wifi_peer *peer;
+
+		list_for_each_entry(peer, &fe->wifi_peers, list) {
+			if (peer->port == port) {
+				had_peers = true;
+				break;
+			}
+		}
+		rtl_fe_wifi_forget_port(fe, port);
+		WRITE_ONCE(port->wifi_id, 0);
+		WRITE_ONCE(port->llid, 0);
+		ret = rtl_fe_flush_locked(fe, port);
+		if (ret)
+			fe->error = ret;
+	}
+	mutex_unlock(&fe->lock);
+	if (had_peers)
+		rtl_fe_mcast_l3_invalidate(fe, false);
 }
 
 int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
@@ -4119,8 +4166,9 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 	u32 words[RTL_FE_ACTION_MAX_WORDS];
 	struct rtl_fe_wifi_peer *peer;
 	struct rtl_fe_port *port;
-	struct rtl_fe_flow *flow;
+	struct rtl_fe_flow *flow, *next;
 	__le32 *slot;
+	bool mcast_invalidate = false;
 	int ret = 0;
 
 	if (!fe)
@@ -4142,32 +4190,48 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 		peer->port = port;
 		ether_addr_copy(peer->address, address);
 		list_add_tail(&peer->list, &fe->wifi_peers);
+		mcast_invalidate = true;
 	}
-	if (destination)
+	if (destination) {
+		if (peer->destination != destination)
+			mcast_invalidate = true;
 		peer->destination = destination;
-	list_for_each_entry(flow, &fe->flows, list) {
-		if (!flow->installed || flow->deleting || flow->mcast || flow->output != port ||
+	} else if (peer) {
+		mcast_invalidate = true;
+	}
+	list_for_each_entry_safe(flow, next, &fe->flows, list) {
+		int err;
+
+		if (!flow->installed || flow->deleting || flow->mcast ||
+		    flow->output != port ||
 		    (!rtl_fe_wifi_port_routed(port) &&
 		     !ether_addr_equal(flow->destination, address)))
 			continue;
-		ret = rtl_fe_age_write(fe, flow->hash_index, 0);
-		if (ret)
-			goto unlock;
-		ret = rtl_fe_cache_command(fe, flow->hash_index, flow->crc16, 1);
-		if (ret)
-			goto unlock;
-		slot = (__le32 *)(fe->memory + RTL_FE_ACTION_OFFSET +
-				  flow->hash_index * RTL_FE_ACTION_BYTES);
-		memcpy(words, slot, sizeof(words));
-		rtl_fe_action_set_mode(words, RTL_FE_MCGID,
-				       destination ? destination :
-						     port->destination,
-				       fe->napt6_active);
-		memcpy(slot, words, sizeof(words));
-		dma_wmb();
-		ret = rtl_fe_age_write(fe, flow->hash_index, 1);
-		if (ret)
-			goto unlock;
+		err = rtl_fe_age_write(fe, flow->hash_index, 0);
+		if (!err)
+			err = rtl_fe_cache_command(fe, flow->hash_index,
+						   flow->crc16, 1);
+		if (!err) {
+			slot = (__le32 *)(fe->memory + RTL_FE_ACTION_OFFSET +
+					  flow->hash_index *
+					  RTL_FE_ACTION_BYTES);
+			memcpy(words, slot, sizeof(words));
+			rtl_fe_action_set_mode(words, RTL_FE_MCGID,
+					       destination ? destination :
+							     port->destination,
+					       fe->napt6_active);
+			memcpy(slot, words, sizeof(words));
+			dma_wmb();
+			err = rtl_fe_age_write(fe, flow->hash_index, 1);
+		}
+		if (err) {
+			int del_err = rtl_fe_delete(fe, flow);
+
+			if (del_err)
+				fe->error = del_err;
+			if (!ret)
+				ret = err;
+		}
 	}
 	if (!destination && peer) {
 		list_del(&peer->list);
@@ -4175,6 +4239,8 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 	}
 unlock:
 	mutex_unlock(&fe->lock);
+	if (mcast_invalidate)
+		rtl_fe_mcast_l3_invalidate(fe, false);
 	return ret;
 }
 
@@ -4371,7 +4437,8 @@ static int rtl_fe_hostpol_rebind_flow(struct rtl_fe *fe,
 	int ret;
 
 	if (!flow->published || flow->deleting ||
-	    flow->kind == RTL_FE_RULE_BRIDGE || flow->pol_owned || !fe->te)
+	    flow->kind == RTL_FE_RULE_BRIDGE || flow->bridge_action ||
+	    flow->mcast || flow->pol_owned || !fe->te)
 		return 0;
 
 	ret = rtl_fe_hostpol_decide(fe, flow->hostpol_source,
@@ -4716,7 +4783,7 @@ static int rtl_fe_mirror_one_flow_locked(struct rtl_fe *fe,
 	int ret;
 
 	if (!flow->published || flow->deleting ||
-	    flow->kind == RTL_FE_RULE_BRIDGE)
+	    flow->kind == RTL_FE_RULE_BRIDGE || flow->bridge_action)
 		return -EINVAL;
 	ret = rtl_fe_age_write(fe, flow->hash_index, 0);
 	if (ret)
@@ -4747,7 +4814,7 @@ static int rtl_fe_mirror_flows(struct rtl_fe *fe, bool enable)
 		bool eff = enable && (!fe->mirror_selective || flow->mirror_flow);
 
 		if (!flow->published || flow->deleting ||
-		    flow->kind == RTL_FE_RULE_BRIDGE)
+		    flow->kind == RTL_FE_RULE_BRIDGE || flow->bridge_action)
 			continue;
 		ret = rtl_fe_mirror_one_flow_locked(fe, flow, eff);
 		if (ret)
@@ -5284,6 +5351,7 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 unregister_netdev:
 	unregister_netdevice_notifier(&fe->netdev_nb);
 stop_mcast_l3:
+	rtl_fe_mcast_stop(fe);
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 exit_subsystems:
@@ -5318,6 +5386,7 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	debugfs_remove_recursive(fe->debugfs);
 	unregister_netdevice_notifier(&fe->netdev_nb);
 	unregister_netevent_notifier(&fe->neigh_nb);
+	rtl_fe_mcast_stop(fe);
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	cancel_delayed_work_sync(&fe->cleanup_work);

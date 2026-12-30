@@ -73,7 +73,7 @@ int rtl9617c_ni_wifi_detach(struct device *dev, unsigned int id)
 	rcu_assign_pointer(ni->wifi[id], NULL);
 	synchronize_net();
 
-	rtl_fe_flush_port(ni->fe, endpoint->netdev);
+	rtl_fe_detach_wifi_port(ni->fe, endpoint->netdev);
 	ret = rtl_ni_dma_vp_drain_wait(&ni->dma);
 	if (ret)
 		dev_warn(ni->dev, "Wi-Fi VP drain timed out: %d\n", ret);
@@ -86,7 +86,6 @@ int rtl9617c_ni_wifi_detach(struct device *dev, unsigned int id)
 		napi_enable(&rxq->napi);
 		napi_schedule(&rxq->napi);
 	}
-	rtl_fe_remove_port(ni->fe, endpoint->netdev);
 	dev_put(endpoint->netdev);
 	rtl_ni_engine_put(ni);
 	return 0;
@@ -241,7 +240,9 @@ int rtl9617c_ni_wifi_radio_attach(struct device *dev, unsigned int slot,
 
 	uplink = dmam_alloc_coherent(ni->dev, RTL_WIFI_UPLINK_DMA_BYTES,
 				     &uplink_dma, GFP_KERNEL);
-	if (!uplink || upper_32_bits(uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES - 1)) {
+	if (!uplink ||
+	    upper_32_bits(uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES - 1) ||
+	    (u64)uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES > 0x20000000ULL) {
 		if (uplink)
 			dmam_free_coherent(ni->dev, RTL_WIFI_UPLINK_DMA_BYTES,
 					   uplink, uplink_dma);
